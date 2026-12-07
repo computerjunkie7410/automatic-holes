@@ -1,0 +1,20 @@
+{
+    "FileVersion": 3,
+    "Version": 1,
+    "VersionName": "1.0.0",
+    "SemVersion": "1.0.0",
+    "FriendlyName": "Automatic Holes",
+    "Description": "Add floor and wall holes when you build conveyors and pipelines.",
+    "Category": "Logistics",
+    "CanContainContent": false,
+    "IsBetaVersion": false,
+    "Installed": false,
+    "GameVersion": ">=520140",
+    "Modules": [
+        { "Name": "AutomaticHoles", "Type": "Runtime", "LoadingPhase": "Default" }
+    ],
+    "Plugins": [
+        { "Name": "SML", "Enabled": true, "SemVersion": "^3.12.1" },
+        { "Name": "AbstractInstance", "Enabled": true }
+    ]
+}
