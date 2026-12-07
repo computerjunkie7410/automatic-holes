@@ -15,6 +15,6 @@
     ],
     "Plugins": [
         { "Name": "SML", "Enabled": true, "SemVersion": "^3.12.1" },
-        { "Name": "AbstractInstance", "Enabled": true }
+        { "Name": "AbstractInstance", "Enabled": true, "BasePlugin": true }
     ]
 }
