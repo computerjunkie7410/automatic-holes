@@ -15,6 +15,8 @@ Ensure you have the various holes unlocked in the game.
 
 Hold **Left Shift** while aiming the far end to extend the route. Keep holding it as you click to build so the mod adds holes where the route crosses a supported surface. For a route within normal build range, you only need to hold **Left Shift** on the final click.
 
+The Build Gun includes the predicted fitting costs and an automatic placement surcharge of 10%, rounded up to a whole fitting. For example, one predicted fitting costs the materials for two. With zero predicted fittings, only the normal route and support costs apply. Dismantling uses the game's usual refund for each piece.
+
 ## Demo
 
 [Watch the Automatic Holes demo on YouTube](https://www.youtube.com/watch?v=3Fn_hES8CP4)
