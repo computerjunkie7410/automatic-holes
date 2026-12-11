@@ -17,8 +17,6 @@ Hold the **Build Modifier** key (default **Left Shift**) while aiming the far en
 
 Change the key under **Controls → Automatic Holes → Build Modifier**. The same key applies when adjusting the preview with the mouse wheel.
 
-If you installed an older version manually, remove the old `FactoryGame/Mods/AutomaticHoles` folder when upgrading. This version installs under `FactoryGame/Mods/GameFeatures/AutomaticHoles`.
-
 ## Demo
 
 [Watch the Automatic Holes demo on YouTube](https://www.youtube.com/watch?v=3Fn_hES8CP4)
