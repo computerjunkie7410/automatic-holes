@@ -13,7 +13,11 @@ Automatically add floor and wall holes when building lifts/belts/pipes through f
 
 Ensure you have the various holes unlocked in the game.
 
-Hold **Left Shift** while aiming the far end to extend the route. Keep holding it as you click to build so the mod adds holes where the route crosses a supported surface. For a route within normal build range, you only need to hold **Left Shift** on the final click.
+Hold the **Build Modifier** key (default **Left Shift**) while aiming the far end to extend the route. Keep holding it as you click to build so the mod adds holes where the route crosses a supported surface. For a route within normal build range, you only need to hold it on the final click.
+
+Change the key under **Controls → Automatic Holes → Build Modifier**. The same key applies when adjusting the preview with the mouse wheel.
+
+If you installed an older version manually, remove the old `FactoryGame/Mods/AutomaticHoles` folder when upgrading. This version installs under `FactoryGame/Mods/GameFeatures/AutomaticHoles`.
 
 ## Demo
 

@@ -1,5 +1,6 @@
 #include "AbstractInstanceInterface.h"
 #include "AbstractInstanceManager.h"
+#include "Algo/AllOf.h"
 #include "Buildables/FGBuildableConveyorBelt.h"
 #include "Buildables/FGBuildableConveyorLift.h"
 #include "Buildables/FGBuildableFoundation.h"
@@ -20,6 +21,7 @@
 #include "FGFactoryConnectionComponent.h"
 #include "FGInventoryComponent.h"
 #include "FGInventoryLibrary.h"
+#include "FGInputLibrary.h"
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGPipeConnectionComponent.h"
 #include "FGPlayerState.h"
@@ -389,10 +391,24 @@ namespace
         return Gun ? Gun->GetInstigatorCharacter() : Cast<AFGCharacterPlayer>(Hologram->GetInstigator());
     }
 
-    bool IsShiftHeld(const AFGCharacterPlayer* Player)
+    bool IsBuildModifierHeld(APlayerController* Controller)
     {
-        const auto* Controller = Player ? Cast<APlayerController>(Player->GetController()) : nullptr;
-        return Controller && Controller->IsLocalController() && Controller->IsInputKeyDown(EKeys::LeftShift);
+        if (!Controller || !Controller->IsLocalController())
+        {
+            return false;
+        }
+
+        static const FName MappingName(TEXT("AutomaticHoles.BuildModifier"));
+        FKey Key;
+        TArray<FKey> Modifiers;
+        return UFGInputLibrary::GetCurrentMappingForAction(Controller, MappingName, Key, Modifiers) &&
+            Key.IsValid() && Controller->IsInputKeyDown(Key) &&
+            Algo::AllOf(Modifiers, [Controller](const FKey& Modifier) { return Controller->IsInputKeyDown(Modifier); });
+    }
+
+    bool IsBuildModifierHeld(const AFGCharacterPlayer* Player)
+    {
+        return IsBuildModifierHeld(Player ? Cast<APlayerController>(Player->GetController()) : nullptr);
     }
 
     bool IsLocalRoutePlacement(const AFGHologram* Hologram)
@@ -408,7 +424,7 @@ namespace
 
     bool CanExtendRoute(const AFGHologram* Hologram)
     {
-        return IsLocalRoutePlacement(Hologram) && IsShiftHeld(GetBuilder(Hologram));
+        return IsLocalRoutePlacement(Hologram) && IsBuildModifierHeld(GetBuilder(Hologram));
     }
 
     bool IsExtendedLift(float Height, float Limit)
@@ -2032,7 +2048,7 @@ public:
         {
             const bool bWheelAxis = Input.Key == EKeys::MouseWheelAxis;
             if ((!bWheelAxis && Input.Key != EKeys::MouseScrollUp && Input.Key != EKeys::MouseScrollDown) ||
-                !Controller->IsInputKeyDown(EKeys::LeftShift) || Controller->IsPaused() ||
+                !IsBuildModifierHeld(Controller) || Controller->IsPaused() ||
                 Controller->ShouldShowMouseCursor())
             {
                 return;
@@ -2075,7 +2091,7 @@ public:
         const auto ExtendPipeSpline = [](auto& Scope, AFGPipelineHologram* Pipe)
         {
             if (IsLocalRoutePlacement(Pipe) &&
-                (IsShiftHeld(GetBuilder(Pipe)) ||
+                (IsBuildModifierHeld(GetBuilder(Pipe)) ||
                     (FAutomaticHolesPipeAccess::HasFloorHole(Pipe, 0) && FAutomaticHolesPipeAccess::HasFloorHole(Pipe, 1))))
             {
                 const TGuardValue<float> LengthGuard(FAutomaticHolesPipeAccess::MaximumLength(Pipe), ExtendedBuildRange);
@@ -2103,7 +2119,7 @@ public:
             {
                 return;
             }
-            const bool bShiftHeld = IsShiftHeld(GetBuilder(Hologram));
+            const bool bShiftHeld = IsBuildModifierHeld(GetBuilder(Hologram));
             if (const auto* Lift = Cast<AFGConveyorLiftHologram>(Hologram);
                 Lift && bShiftHeld && FAutomaticHolesLiftAccess::IsAimingEndpoint(Lift))
             {
@@ -2179,7 +2195,7 @@ public:
                 if (LogBuildCosts())
                 {
                     FString Line = FString::Printf(TEXT("recipe=%s shift=%d cost=[%s]"),
-                        *GetNameSafe(Hologram->GetRecipe().Get()), IsShiftHeld(GetBuilder(Hologram)), *FormatCost(Cost));
+                        *GetNameSafe(Hologram->GetRecipe().Get()), IsBuildModifierHeld(GetBuilder(Hologram)), *FormatCost(Cost));
                     static FString Previous;
                     if (Line != Previous)
                     {
