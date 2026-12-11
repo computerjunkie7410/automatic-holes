@@ -4,10 +4,12 @@ Automatically add floor and wall holes when building conveyor lifts, conveyor be
 
 ## Features
 
+At each crossing, the mod places the vanilla hole and connects the sections as you would when building by hand in Satisfactory.
+
 - Conveyor lifts get floor holes through foundations.
 - Conveyor belts get wall holes through walls, including angled crossings.
 - Pipelines get floor holes through foundations and wall holes through walls, including angled wall crossings.
-- Hypertubes get connected tube sections at both floor and wall holes.
+- Hypertubes get floor holes through foundations and wall holes through walls.
 - All four can extend past their normal build limits. Lifts, pipes, and hypertubes can span farther between floor holes. Long belts, pipes, and hypertubes may be placed as multiple connected sections.
 
 ## Usage
