@@ -1,10 +1,10 @@
 {
     "FileVersion": 3,
     "Version": 1,
-    "VersionName": "1.1.0",
-    "SemVersion": "1.1.0",
+    "VersionName": "1.2.0",
+    "SemVersion": "1.2.0",
     "FriendlyName": "Automatic Holes",
-    "Description": "Add floor and wall holes when you build conveyors and pipelines.",
+    "Description": "Add floor and wall holes when you build conveyors, pipelines, and hypertubes.",
     "Category": "Logistics",
     "CanContainContent": true,
     "BuiltInInitialFeatureState": "Active",
