@@ -13,6 +13,7 @@
 #include "EngineUtils.h"
 #include "Equipment/FGBuildGun.h"
 #include "Equipment/FGBuildGunBuild.h"
+#include "Equipment/FGBuildGunDismantle.h"
 #include "FGBuildableSubsystem.h"
 #include "FGCentralStorageSubsystem.h"
 #include "FGCharacterPlayer.h"
@@ -25,29 +26,35 @@
 #include "FGRecipe.h"
 #include "FGRecipeManager.h"
 #include "FGConstructDisqualifier.h"
+#include "FGDismantleInterface.h"
 #include "GameFramework/PlayerController.h"
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGConveyorBeltHologram.h"
 #include "Hologram/FGConveyorLiftHologram.h"
 #include "Hologram/FGPipelineHologram.h"
 #include "Hologram/FGWallPassthroughHologram.h"
+#include "HAL/PlatformTime.h"
+#include "Hologram/HologramHelpers.h"
 #include "InputCoreTypes.h"
 #include "InputKeyEventArgs.h"
 #include "InstanceData.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Misc/ScopeExit.h"
 #include "Modules/ModuleManager.h"
 #include "Patching/NativeHookManager.h"
 #include "StaticMeshResources.h"
-#include "TimerManager.h"
 #include "UObject/UnrealType.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAutomaticHoles, Log, All);
+DEFINE_LOG_CATEGORY_STATIC(LogAutomaticHolesCost, Log, All);
 
 class FAutomaticHolesLiftAccess
 {
 public:
     static float& MaximumHeight(AFGConveyorLiftHologram* Hologram) { return Hologram->mMaximumHeight; }
     static float MaximumHeight(const AFGConveyorLiftHologram* Hologram) { return Hologram->mMaximumHeight; }
+    static float CostLength(const AFGConveyorLiftHologram* Hologram) { return Hologram->mMeshHeight; }
     static bool IsAimingEndpoint(const AFGConveyorLiftHologram* Hologram) { return Hologram->mActivePointIdx == 1; }
     static FVector Endpoint(const AFGConveyorLiftHologram* Hologram)
     {
@@ -75,7 +82,13 @@ public:
 class FAutomaticHolesPipeAccess
 {
 public:
+    static const USplineComponent* Spline(const AFGPipelineHologram* Hologram) { return Hologram->mSplineComponent; }
+    static float CostLength(const AFGPipelineHologram* Hologram)
+    {
+        return Hologram->mMeshLength * AFGBuildablePipeBase::PIPE_COST_LENGTH_MULTIPLIER;
+    }
     static float& MaximumLength(AFGPipelineHologram* Hologram) { return Hologram->mMaxSplineLength; }
+    static float MaximumLength(const AFGPipelineHologram* Hologram) { return Hologram->mMaxSplineLength; }
     static bool HasFloorHole(const AFGPipelineHologram* Hologram, int32 Index)
     {
         const auto& Holes = Hologram->mSnappedPassthroughs;
@@ -118,6 +131,8 @@ public:
 class FAutomaticHolesBeltAccess
 {
 public:
+    static const USplineComponent* Spline(const AFGConveyorBeltHologram* Hologram) { return Hologram->mSplineComponent; }
+    static float CostLength(const AFGConveyorBeltHologram* Hologram) { return Hologram->mMeshLength; }
     static float& MaximumLength(AFGConveyorBeltHologram* Hologram) { return Hologram->mMaxSplineLength; }
 
     template<typename HandlerType>
@@ -158,7 +173,209 @@ namespace
     constexpr float MinimumSplineEnd = 400.0f;
     constexpr double MinimumWallAlignment = 0.17;
     constexpr float JoinThickness = 100.0f;
-    thread_local bool bIncludeExtendedLiftCost = false;
+    constexpr int32 FittingsPerExtra = 10;
+
+    struct FPlacementCost
+    {
+        TArray<FItemAmount> Sections;
+        TArray<FItemAmount> Fittings;
+        TArray<FItemAmount> Supports;
+        int32 PlannedFittings = 0;
+    };
+
+    struct FFinalPlacement
+    {
+        const AFGHologram* Hologram = nullptr;
+        FPlacementCost Quote;
+    };
+
+    struct FRoutePurchase
+    {
+        const AFGHologram* Hologram;
+        AFGBuildable* Route = nullptr;
+        FPlacementCost ApprovedCost;
+        int32 NewSupportCount = 0;
+        TArray<FItemAmount> SupportCost;
+        TArray<FItemAmount> BaseCost;
+        TArray<FItemAmount> UnsplitCost;
+        float CostLength = 0;
+        float LengthLimit = 0;
+        bool bNativeChargeDeferred = false;
+    };
+
+    thread_local FRoutePurchase* RoutePurchase = nullptr;
+    thread_local const AFGHologram* PricingHologram = nullptr;
+    thread_local FFinalPlacement* FinalPlacement = nullptr;
+
+    struct FRouteQuote
+    {
+        TWeakObjectPtr<const AFGHologram> Hologram;
+        TWeakObjectPtr<const UClass> Recipe;
+        TArray<FInterpCurvePoint<FVector>> SplinePoints;
+        FTransform Transform;
+        FVector LiftEndpoint = FVector::ZeroVector;
+        float Length = 0;
+        float LengthLimit = 0;
+        bool bStartFloor = false;
+        bool bEndFloor = false;
+        double ExpiresAt = 0;
+        FPlacementCost Cost;
+    };
+
+    thread_local TOptional<FRouteQuote> CachedRouteQuote;
+
+    // The native cost includes only active support holograms at either end.
+    TArray<FItemAmount> NativeSupportCost(const AFGHologram* Hologram)
+    {
+        TArray<FItemAmount> Cost;
+        for (const auto* Child : Hologram->GetHologramChildren())
+        {
+            if (Child && !Child->IsDisabled())
+            {
+                Cost.Append(Child->GetCost(true));
+            }
+        }
+        return Cost;
+    }
+
+    void AppendCost(TArray<FItemAmount>& Total, const TArray<FItemAmount>& Base, int32 Multiplier = 1)
+    {
+        for (FItemAmount Item : Base)
+        {
+            Item.Amount *= Multiplier;
+            Total.Add(Item);
+        }
+    }
+
+    bool LogBuildCosts()
+    {
+        static const bool bEnabled = FParse::Param(FCommandLine::Get(), TEXT("AutomaticHolesCostLog"));
+        return bEnabled;
+    }
+
+    FString FormatCost(const TArray<FItemAmount>& Cost)
+    {
+        TArray<FString> Items;
+        Items.Reserve(Cost.Num());
+        for (const FItemAmount& Item : Cost)
+        {
+            Items.Add(FString::Printf(TEXT("%s=%d"), *GetNameSafe(Item.ItemClass.Get()), Item.Amount));
+        }
+        Items.Sort();
+        return Items.IsEmpty() ? TEXT("-") : FString::Join(Items, TEXT(", "));
+    }
+
+    TArray<FItemAmount> CountsFromStacks(const TArray<FInventoryStack>& Stacks)
+    {
+        TArray<FItemAmount> Items;
+        for (const auto& Stack : Stacks)
+        {
+            if (Stack.HasItems())
+            {
+                Items.Emplace(Stack.Item.GetItemClass(), Stack.NumItems);
+            }
+        }
+        return Items;
+    }
+
+    using FItemCounts = TMap<TSubclassOf<UFGItemDescriptor>, int32>;
+
+    FItemCounts CountItems(const TArray<FItemAmount>& Items)
+    {
+        FItemCounts Counts;
+        for (const FItemAmount& Item : Items)
+        {
+            Counts.FindOrAdd(Item.ItemClass) += Item.Amount;
+        }
+        return Counts;
+    }
+
+    FString FormatChanges(const FItemCounts& Before, const FItemCounts& After)
+    {
+        TArray<FString> Changes;
+        for (const auto& Item : Before)
+        {
+            const int32 NewCount = After.FindRef(Item.Key);
+            if (NewCount != Item.Value)
+            {
+                Changes.Add(FString::Printf(TEXT("%s=%d->%d (%+d)"), *GetNameSafe(Item.Key.Get()),
+                    Item.Value, NewCount, NewCount - Item.Value));
+            }
+        }
+        for (const auto& Item : After)
+        {
+            if (!Before.Contains(Item.Key) && Item.Value != 0)
+            {
+                Changes.Add(FString::Printf(TEXT("%s=0->%d (%+d)"), *GetNameSafe(Item.Key.Get()), Item.Value, Item.Value));
+            }
+        }
+        Changes.Sort();
+        return Changes.IsEmpty() ? TEXT("-") : FString::Join(Changes, TEXT(", "));
+    }
+
+    struct FInventoryCostLog
+    {
+        UFGInventoryComponent* Inventory = nullptr;
+        AFGCentralStorageSubsystem* Depot = nullptr;
+        FItemCounts BackpackBefore;
+        FItemCounts DepotBefore;
+        const TCHAR* Event;
+        uint64 Id = 0;
+
+        FInventoryCostLog(const TCHAR* InEvent, AFGCharacterPlayer* Player) : Event(InEvent)
+        {
+            if (!LogBuildCosts() || !Player)
+            {
+                return;
+            }
+            Inventory = Player->GetInventory();
+            if (Inventory)
+            {
+                static uint64 NextId = 0;
+                Id = ++NextId;
+                Depot = AFGCentralStorageSubsystem::Get(Player->GetWorld());
+                BackpackBefore = BackpackCounts();
+                DepotBefore = DepotCounts();
+                UE_LOG(LogAutomaticHolesCost, Display, TEXT("%s id=%llu no_build_cost=%d depot_containers=%d"),
+                    Event, Id, Inventory->GetNoBuildCost(), Depot ? Depot->GetCentralStorageContainers().Num() : 0);
+            }
+        }
+
+        ~FInventoryCostLog()
+        {
+            if (IsValid(Inventory))
+            {
+                UE_LOG(LogAutomaticHolesCost, Display, TEXT("%s id=%llu backpack=[%s] depot=[%s]"),
+                    Event, Id, *FormatChanges(BackpackBefore, BackpackCounts()), *FormatChanges(DepotBefore, DepotCounts()));
+            }
+        }
+
+        FItemCounts BackpackCounts() const
+        {
+            TArray<FInventoryStack> Stacks;
+            Inventory->GetInventoryStacks(Stacks);
+            return CountItems(CountsFromStacks(Stacks));
+        }
+
+        FItemCounts DepotCounts() const
+        {
+            TArray<FItemAmount> Items;
+            if (IsValid(Depot))
+            {
+                Depot->GetAllItemsFromCentralStorage(Items);
+            }
+            return CountItems(Items);
+        }
+    };
+
+    thread_local uint64 DismantleLogId = 0;
+    thread_local bool bLoggingOverflow = false;
+
+    void LogOverflow(const TArray<FInventoryStack>& Refund)
+    {
+        UE_LOG(LogAutomaticHolesCost, Display, TEXT("dismantle id=%llu overflow=[%s]"),
+            DismantleLogId, *FormatCost(CountsFromStacks(Refund)));
+    }
 
     AFGCharacterPlayer* GetBuilder(const AFGHologram* Hologram)
     {
@@ -199,12 +416,19 @@ namespace
 
     struct FRoute
     {
-        AFGBuildable* Buildable;
+        const AActor* Actor;
+        AFGBuildable* Buildable = nullptr;
+        bool bBelt;
+        bool bPipe;
+        bool bLift;
         const USplineComponent* Spline = nullptr;
         AFGBuildableConveyorLift* Lift = nullptr;
         float Length = 0;
+        float LiftStart = 0;
 
-        explicit FRoute(AFGBuildable* InBuildable) : Buildable(InBuildable)
+        explicit FRoute(AFGBuildable* Buildable)
+            : Actor(Buildable), Buildable(Buildable), bBelt(Buildable->IsA<AFGBuildableConveyorBelt>()),
+              bPipe(Buildable->IsA<AFGBuildablePipeline>()), bLift(Buildable->IsA<AFGBuildableConveyorLift>())
         {
             if (const auto* Belt = Cast<AFGBuildableConveyorBelt>(Buildable))
             {
@@ -225,6 +449,13 @@ namespace
             }
         }
 
+        FRoute(const AFGHologram* Hologram, const USplineComponent* InSpline)
+            : Actor(Hologram), bBelt(Hologram->IsA<AFGConveyorBeltHologram>()),
+              bPipe(Hologram->IsA<AFGPipelineHologram>()), bLift(Hologram->IsA<AFGConveyorLiftHologram>()),
+              Spline(InSpline), Length(Spline ? Spline->GetSplineLength() : CastChecked<AFGConveyorLiftHologram>(Hologram)->GetHeight())
+        {
+        }
+
         FVector At(float Distance) const
         {
             if (Spline)
@@ -232,8 +463,9 @@ namespace
                 return Spline->GetLocationAtDistanceAlongSpline(Distance, ESplineCoordinateSpace::World);
             }
             // Use the shaft center through both upwards and downwards builds.
-            return Lift->GetActorLocation() +
-                FVector::UpVector * FMath::CopySign(Distance, Lift->GetTopTransform().GetTranslation().Z);
+            const double Z = Lift ? Lift->GetTopTransform().GetTranslation().Z
+                : FAutomaticHolesLiftAccess::Endpoint(CastChecked<AFGConveyorLiftHologram>(Actor)).Z - Actor->GetActorLocation().Z;
+            return Actor->GetActorLocation() + FVector::UpVector * FMath::CopySign(LiftStart + Distance, Z);
         }
 
         float ClosestOffset(const FVector& Position) const
@@ -414,12 +646,12 @@ namespace
         const double Alignment = -FVector::DotProduct(Normal, IntoSurface);
         if (const auto* Floor = Cast<AFGBuildableFoundation>(Actor))
         {
-            return !Route.Buildable->IsA<AFGBuildableConveyorBelt>() && !Floor->mIsFrame &&
+            return !Route.bBelt && !Floor->mIsFrame &&
                 FMath::IsNearlyZero(Floor->mElevation) && FMath::Abs(Normal.Z) > 0.95 && Alignment > 0.7;
         }
         if (const auto* Wall = Cast<AFGBuildableWall>(Actor))
         {
-            return !Route.Lift && FMath::IsNearlyZero(Wall->mAngularDepth) &&
+            return !Route.bLift && FMath::IsNearlyZero(Wall->mAngularDepth) &&
                 FMath::Abs(FVector::DotProduct(Wall->GetActorForwardVector(), Normal)) > 0.95 &&
                 Alignment > MinimumWallAlignment;
         }
@@ -429,11 +661,11 @@ namespace
     TArray<FCrossing> FindCrossings(const FRoute& Route, bool bSampleBeltOpening = false)
     {
         TArray<FSurface> Entries, Exits;
-        const bool bBelt = Route.Buildable->IsA<AFGBuildableConveyorBelt>();
+        const bool bBelt = Route.bBelt;
         const FVector SampleOffset = bSampleBeltOpening
             ? FVector::UpVector * AFGBuildableConveyorBase::DEFAULT_CONVEYOR_HEIGHT : FVector::ZeroVector;
-        FCollisionQueryParams Query(SCENE_QUERY_STAT(AutomaticHoles), false, Route.Buildable);
-        UWorld* World = Route.Buildable->GetWorld();
+        FCollisionQueryParams Query(SCENE_QUERY_STAT(AutomaticHoles), false, Route.Actor);
+        UWorld* World = Route.Actor->GetWorld();
         AAbstractInstanceManager* Instances = AAbstractInstanceManager::GetInstanceManager(World);
         const FCollisionObjectQueryParams Objects(FCollisionObjectQueryParams::AllObjects);
         for (float Offset = 0; Offset < Route.Length;)
@@ -591,38 +823,41 @@ namespace
 
     bool HasHoleAt(UWorld* World, TSubclassOf<AFGBuildable> HoleClass, const FVector& Center, bool bFloor);
 
-    AFGBuildable* BuildLiftJoin(const FRoute& Route, const FCrossing& Crossing, AFGCharacterPlayer* Player,
-        UFGInventoryComponent* Inventory, AFGCentralStorageSubsystem* Storage, TArray<FItemAmount>& OutCost)
+    TSubclassOf<UFGRecipe> FindLiftJoin(const FRoute& Route, const FCrossing& Crossing)
     {
-        UWorld* World = Player->GetWorld();
-        const auto Recipe = GetLiftJoinRecipe(World);
+        const auto Recipe = GetLiftJoinRecipe(Route.Actor->GetWorld());
         if (!Recipe)
         {
             return nullptr;
         }
         const auto HoleClass = AFGBuildable::GetBuildableClassFromRecipe(Recipe);
+        return HoleClass && HoleClass->IsChildOf(AFGBuildablePassthrough::StaticClass()) &&
+            !HasHoleAt(Route.Actor->GetWorld(), HoleClass, Crossing.Center, true) ? Recipe : nullptr;
+    }
+
+    TArray<FItemAmount> LiftJoinCost(UWorld* World, TSubclassOf<UFGRecipe> Recipe)
+    {
+        const auto HoleClass = AFGBuildable::GetBuildableClassFromRecipe(Recipe);
+        const auto* Hole = CastChecked<AFGBuildablePassthrough>(HoleClass->GetDefaultObject());
+        TArray<FItemAmount> Cost;
+        AppendCost(Cost, UFGRecipe::GetIngredients(World, Recipe),
+            AFGBuildable::GetCostMultiplierForLength(JoinThickness, Hole->GetCostSegmentLength()));
+        return Cost;
+    }
+
+    AFGBuildable* BuildLiftJoin(const FRoute& Route, const FCrossing& Crossing, AFGCharacterPlayer* Player,
+        TArray<FItemAmount>& OutCost)
+    {
+        UWorld* World = Player->GetWorld();
         auto* Subsystem = AFGBuildableSubsystem::Get(World);
-        if (!Subsystem || !HoleClass || !HoleClass->IsChildOf(AFGBuildablePassthrough::StaticClass()) ||
-            HasHoleAt(World, HoleClass, Crossing.Center, true))
+        const auto Recipe = FindLiftJoin(Route, Crossing);
+        if (!Subsystem || !Recipe)
         {
             return nullptr;
         }
+        const auto HoleClass = AFGBuildable::GetBuildableClassFromRecipe(Recipe);
 
-        if (!Inventory->GetNoBuildCost())
-        {
-            OutCost = UFGRecipe::GetIngredients(World, Recipe);
-            for (const FItemAmount& Item : OutCost)
-            {
-                const int32 Available = Inventory->GetNumItems(Item.ItemClass) +
-                    Storage->GetNumItemsFromCentralStorage(Item.ItemClass);
-                if (Available < Item.Amount)
-                {
-                    return nullptr;
-                }
-            }
-        }
-
-        const FTransform Transform(Route.Buildable->GetActorRotation().Quaternion(), Crossing.Center);
+        const FTransform Transform(Route.Actor->GetActorRotation().Quaternion(), Crossing.Center);
         auto* Hole = Cast<AFGBuildablePassthrough>(Subsystem->BeginSpawnBuildable(HoleClass, Transform));
         if (Hole)
         {
@@ -630,6 +865,7 @@ namespace
             Hole->SetSnappedBuildingThickness_BeforeBeginPlay(JoinThickness);
             Hole->SetBuildEffectInstigator(Player);
             Hole->FinishSpawning(Transform);
+            OutCost = LiftJoinCost(World, Recipe);
         }
         return Hole;
     }
@@ -658,19 +894,24 @@ namespace
 
     // Scope clearance exceptions to the route and any wall layers at this crossing.
     const AFGHologram* ValidatingHole = nullptr;
-    const AFGBuildable* RouteToIgnore = nullptr;
+    const AActor* RouteToIgnore = nullptr;
     const AActor* WallLayerToIgnore = nullptr;
 
-    AFGBuildable* BuildHole(const FRoute& Route, const FCrossing& Crossing, AFGCharacterPlayer* Player,
-        UFGInventoryComponent* Inventory, TArray<FItemAmount>& OutCost)
+    AFGHologram* PrepareHole(const FRoute& Route, const FCrossing& Crossing, AFGCharacterPlayer* Player)
     {
+        auto* Inventory = Player ? Player->GetInventory() : nullptr;
+        if (!Inventory)
+        {
+            return nullptr;
+        }
+
         UWorld* World = Player->GetWorld();
         const auto* Recipes = AFGRecipeManager::Get(World);
-        auto Recipe = LoadClass<UFGRecipe>(nullptr, HoleRecipe(Crossing, Route.Buildable->IsA<AFGBuildablePipeline>()));
+        auto Recipe = LoadClass<UFGRecipe>(nullptr, HoleRecipe(Crossing, Route.bPipe));
         if (!Recipes || !Recipe)
         {
             UE_LOG(LogAutomaticHoles, Warning, TEXT("Could not resolve a vanilla hole recipe for %s at %.0f cm."),
-                *GetNameSafe(Route.Buildable->GetClass()), Crossing.Offset);
+                *GetNameSafe(Route.Actor->GetClass()), Crossing.Offset);
             return nullptr;
         }
         if (!Recipes->IsRecipeAvailable(Recipe))
@@ -681,7 +922,7 @@ namespace
         }
 
         // The conveyor wall frame sits one standard conveyor height above the belt spline.
-        const bool bBeltWall = !Crossing.bFloor && Route.Buildable->IsA<AFGBuildableConveyorBelt>();
+        const bool bBeltWall = !Crossing.bFloor && Route.bBelt;
         const FVector OpeningOffset = bBeltWall
             ? FVector::UpVector * AFGBuildableConveyorBase::DEFAULT_CONVEYOR_HEIGHT
             : FVector::ZeroVector;
@@ -712,7 +953,14 @@ namespace
                 *Recipe->GetName(), Crossing.Offset);
             return nullptr;
         }
-        ON_SCOPE_EXIT { Hole->Destroy(); };
+        bool bValid = false;
+        ON_SCOPE_EXIT
+        {
+            if (!bValid)
+            {
+                Hole->Destroy();
+            }
+        };
 
         // The Build Gun resets the spawn-time disqualifier before updating and validating placement.
         Hole->ResetConstructDisqualifiers();
@@ -744,9 +992,10 @@ namespace
         }
         {
             const TGuardValue<const AFGHologram*> HoleGuard(ValidatingHole, Hole);
-            const TGuardValue<const AFGBuildable*> RouteGuard(RouteToIgnore, Route.Buildable);
+            const TGuardValue<const AActor*> RouteGuard(RouteToIgnore, Route.Actor);
             const TGuardValue<const AActor*> WallGuard(WallLayerToIgnore,
                 Crossing.bOverlappingWalls ? Crossing.Entry.GetActor() : nullptr);
+            // Affordability is checked for the complete route by the Build Gun.
             Hole->ValidatePlacementAndCost(Inventory);
         }
         if (!Hole->CanConstruct())
@@ -763,11 +1012,20 @@ namespace
             return nullptr;
         }
 
-        if (!Inventory->GetNoBuildCost())
-        {
-            OutCost = Hole->GetCost(true);
-        }
+        bValid = true;
+        return Hole;
+    }
 
+    AFGBuildable* BuildHole(const FRoute& Route, const FCrossing& Crossing, AFGCharacterPlayer* Player,
+        TArray<FItemAmount>& OutCost)
+    {
+        auto* Hole = PrepareHole(Route, Crossing, Player);
+        if (!Hole)
+        {
+            return nullptr;
+        }
+        ON_SCOPE_EXIT { Hole->Destroy(); };
+        OutCost = Hole->GetCost(true);
         TArray<AActor*> Children;
         return Cast<AFGBuildable>(Hole->Construct(Children, FNetConstructionID{}));
     }
@@ -1086,53 +1344,317 @@ namespace
             AffectedGroups.Num(), StaleChains.Num());
     }
 
-    void AddHoles(AFGBuildable* Buildable, AFGCharacterPlayer* Player, float VanillaLengthLimit)
+    TArray<FCrossing> RouteCrossings(const FRoute& Route, float Limit, bool bStartFloor, bool bEndFloor)
     {
-        if (!IsValid(Buildable) || !IsValid(Player) || !Buildable->HasAuthority() || Buildable->GetBlueprintProxy())
+        if (Route.bLift)
         {
-            return;
+            return PlanLiftCrossings(Route.Actor->GetWorld(), Route.At(0), Route.At(Route.Length), Route.Actor,
+                Limit, bStartFloor, bEndFloor);
+        }
+        auto Crossings = FindCrossings(Route);
+        if (Route.bBelt)
+        {
+            // Check the opening height too, where a raised wall can miss the belt's spline.
+            for (const FCrossing& Raised : FindCrossings(Route, true))
+            {
+                if (!Crossings.ContainsByPredicate([&Raised](const FCrossing& Existing)
+                    { return FMath::IsNearlyEqual(Existing.Offset, Raised.Offset, MatchDistance); }))
+                {
+                    Crossings.Add(Raised);
+                }
+            }
+            Crossings.Sort([](const FCrossing& Left, const FCrossing& Right) { return Left.Offset < Right.Offset; });
+        }
+        return Crossings;
+    }
+
+    TOptional<float> CrossingOffset(const FRoute& Route, const FCrossing& Crossing)
+    {
+        if (Route.Length < 2 * MinimumSegment)
+        {
+            return {};
+        }
+        const float Offset = Route.ClosestOffset(Crossing.Center);
+        if (Offset < MinimumSegment || Offset > Route.Length - MinimumSegment ||
+            FVector::DistSquared(Route.At(Offset), Crossing.Center) > FMath::Square(MatchDistance))
+        {
+            return {};
+        }
+        return Offset;
+    }
+
+    float DirectSplitOffset(float Length, float Limit, bool bStartFloor, bool bEndFloor)
+    {
+        return Limit >= 2 * MinimumSplineEnd && Length > Limit && !(bStartFloor && bEndFloor)
+            ? FMath::Min(Limit - MatchDistance, Length - MinimumSplineEnd) : 0;
+    }
+
+    struct FRoutePricing
+    {
+        const AFGConveyorLiftHologram* Lift;
+        const AFGPipelineHologram* Pipe;
+        const AFGConveyorBeltHologram* Belt;
+
+        explicit FRoutePricing(const AFGHologram* Hologram)
+            : Lift(Cast<AFGConveyorLiftHologram>(Hologram)), Pipe(Cast<AFGPipelineHologram>(Hologram)),
+              Belt(Cast<AFGConveyorBeltHologram>(Hologram))
+        {
         }
 
-        UFGInventoryComponent* Inventory = Player->GetInventory();
-        AFGCentralStorageSubsystem* CentralStorage = AFGCentralStorageSubsystem::Get(Player->GetWorld());
-        if (!Inventory || (!CentralStorage && !Inventory->GetNoBuildCost()))
-        {
-            UE_LOG(LogAutomaticHoles, Warning, TEXT("Could not resolve the inventory for the automatic build."));
-            return;
-        }
-        const auto* PlayerState = Player->GetPlayerState<AFGPlayerState>();
-        const bool bInventoryFirst = PlayerState && PlayerState->GetTakeFromInventoryBeforeCentralStorage();
+        bool IsSupported() const { return Lift || Pipe || Belt; }
 
-        const FRoute Original(Buildable);
-        const UClass* RouteClass = Buildable->GetClass();
-        const auto* OriginalPipe = Cast<AFGBuildablePipeline>(Buildable);
-        const bool bSplitLongSpline = Original.Spline && VanillaLengthLimit >= 2 * MinimumSplineEnd;
-        const auto PipeEndHoles = OriginalPipe ? OriginalPipe->GetSnappedPassthroughs()
-            : TArray<AFGBuildablePassthrough*>{};
-        const TGuardValue<bool> MeshLogGuard(bLogNewLiftMesh, Original.Lift != nullptr);
-        TArray<FCrossing> Crossings;
-        if (Original.Lift)
+        const USplineComponent* Spline() const
         {
-            const auto Holes = Original.Lift->GetSnappedPassthroughs();
-            Crossings = PlanLiftCrossings(Buildable->GetWorld(), Original.At(0), Original.At(Original.Length),
-                Buildable, VanillaLengthLimit, Holes.IsValidIndex(0) && Holes[0], Holes.IsValidIndex(1) && Holes[1]);
+            return Pipe ? FAutomaticHolesPipeAccess::Spline(Pipe) : Belt ? FAutomaticHolesBeltAccess::Spline(Belt) : nullptr;
+        }
+
+        bool HasFloorHole(int32 End) const
+        {
+            return Lift ? FAutomaticHolesLiftAccess::HasFloorHole(Lift, End)
+                : Pipe && FAutomaticHolesPipeAccess::HasFloorHole(Pipe, End);
+        }
+
+        float Limit() const
+        {
+            return Lift ? FAutomaticHolesLiftAccess::MaximumHeight(Lift)
+                : Pipe ? FAutomaticHolesPipeAccess::MaximumLength(Pipe)
+                : Belt->GetMaxSplineLength();
+        }
+
+        float CostLength() const
+        {
+            return Lift ? FAutomaticHolesLiftAccess::CostLength(Lift)
+                : Pipe ? FAutomaticHolesPipeAccess::CostLength(Pipe) : FAutomaticHolesBeltAccess::CostLength(Belt);
+        }
+    };
+
+    struct FPreviewSection
+    {
+        FRoute Route;
+        bool bStartFloor;
+        bool bEndFloor;
+    };
+
+    USplineComponent* MakeSectionSpline(const USplineComponent* Source, const TArray<FSplinePointData>& Points,
+        const FTransform& Transform)
+    {
+        auto* Section = NewObject<USplineComponent>();
+        Section->SetWorldTransform(Transform);
+        Section->ReparamStepsPerSegment = Source->ReparamStepsPerSegment;
+        Section->ClearSplinePoints(false);
+        for (const auto& Point : Points)
+        {
+            Section->AddSplinePointFromData(Point, ESplineCoordinateSpace::Local, false);
+        }
+        Section->UpdateSpline();
+        return Section;
+    }
+
+    bool SplitPreview(TArray<FPreviewSection>& Sections, int32 Index, float Offset, bool bFloor)
+    {
+        const auto Original = Sections[Index];
+        FPreviewSection First{Original.Route, Original.bStartFloor, bFloor};
+        FPreviewSection Second{Original.Route, bFloor, Original.bEndFloor};
+        if (Original.Route.Spline)
+        {
+            TArray<FSplinePointData> Left, Right;
+            FSplineUtils::SplitSplineAtDistance(Original.Route.Spline, Offset, Left, Right);
+            if (Left.Num() < 2 || Right.Num() < 2)
+            {
+                return false;
+            }
+            const FTransform& SourceTransform = Original.Route.Spline->GetComponentTransform();
+            FTransform RightTransform = SourceTransform;
+            // The native split returns right-hand points relative to the cut.
+            RightTransform.SetLocation(Original.Route.At(Offset));
+            First.Route.Spline = MakeSectionSpline(Original.Route.Spline, Left, SourceTransform);
+            Second.Route.Spline = MakeSectionSpline(Original.Route.Spline, Right, RightTransform);
+            First.Route.Length = First.Route.Spline->GetSplineLength();
+            Second.Route.Length = Second.Route.Spline->GetSplineLength();
         }
         else
         {
-            Crossings = FindCrossings(Original);
-            if (Buildable->IsA<AFGBuildableConveyorBelt>())
+            First.Route.Length = Offset;
+            Second.Route.Length -= Offset;
+            Second.Route.LiftStart += Offset;
+        }
+        Sections[Index] = First;
+        Sections.Insert(Second, Index + 1);
+        return true;
+    }
+
+    int32 PreviewRouteMultiplier(const AFGHologram* Hologram, const FRoutePricing& Pricing, FPlacementCost& Quote)
+    {
+        const FRoute Route(Hologram, Pricing.Spline());
+        const bool bStartFloor = Pricing.HasFloorHole(0);
+        const bool bEndFloor = Pricing.HasFloorHole(1);
+        const float Limit = Pricing.Limit();
+        auto* Player = GetBuilder(Hologram);
+        TArray<FPreviewSection> Sections{{Route, bStartFloor, bEndFloor}};
+        for (const FCrossing& Crossing : RouteCrossings(Route, Limit, bStartFloor, bEndFloor))
+        {
+            for (int32 Index = 0; Index < Sections.Num(); ++Index)
             {
-                // Check the opening height too, where a raised wall can miss the belt's spline.
-                for (const FCrossing& Raised : FindCrossings(Original, true))
+                const auto Offset = CrossingOffset(Sections[Index].Route, Crossing);
+                if (!Offset)
                 {
-                    if (!Crossings.ContainsByPredicate([&Raised](const FCrossing& Existing)
-                        { return FMath::IsNearlyEqual(Existing.Offset, Raised.Offset, MatchDistance); }))
-                    {
-                        Crossings.Add(Raised);
-                    }
+                    continue;
                 }
-                Crossings.Sort([](const FCrossing& Left, const FCrossing& Right) { return Left.Offset < Right.Offset; });
+                TArray<FItemAmount> Cost;
+                if (Crossing.bLiftJoin)
+                {
+                    const auto Recipe = FindLiftJoin(Route, Crossing);
+                    if (!Recipe)
+                    {
+                        break;
+                    }
+                    Cost = LiftJoinCost(Route.Actor->GetWorld(), Recipe);
+                }
+                else
+                {
+                    auto* Hole = PrepareHole(Route, Crossing, Player);
+                    if (!Hole)
+                    {
+                        break;
+                    }
+                    Cost = Hole->GetCost(true);
+                    Hole->Destroy();
+                }
+                if (SplitPreview(Sections, Index, *Offset, Crossing.bFloor))
+                {
+                    Quote.Fittings.Append(Cost);
+                    // Price each extra slot with the first fitting recipe in its group of up to ten.
+                    if (Quote.PlannedFittings % FittingsPerExtra == 0)
+                    {
+                        Quote.Fittings.Append(Cost);
+                    }
+                    ++Quote.PlannedFittings;
+                }
+                break;
             }
+        }
+        if (Quote.PlannedFittings == 0)
+        {
+            return Hologram->GetBaseCostMultiplier();
+        }
+        if (Route.Spline)
+        {
+            for (int32 Index = 0; Index < Sections.Num(); ++Index)
+            {
+                const auto& Section = Sections[Index];
+                const float Offset = DirectSplitOffset(Section.Route.Length, Limit, Section.bStartFloor, Section.bEndFloor);
+                if (Offset > 0)
+                {
+                    SplitPreview(Sections, Index, Offset, false);
+                }
+            }
+        }
+        const float CostLength = Pricing.CostLength();
+        int32 Multiplier = 0;
+        for (const auto& Section : Sections)
+        {
+            Multiplier += AFGBuildable::GetCostMultiplierForLength(Section.Route.Length, CostLength);
+        }
+        return Multiplier;
+    }
+
+    FPlacementCost QuoteRoute(const AFGHologram* Hologram, const FRoutePricing& Pricing)
+    {
+        const auto* Spline = Pricing.Spline();
+        const FTransform& Transform = Spline ? Spline->GetComponentTransform() : Hologram->GetActorTransform();
+        const FVector LiftEndpoint = Pricing.Lift ? FAutomaticHolesLiftAccess::Endpoint(Pricing.Lift) : FVector::ZeroVector;
+        const float Length = Spline ? Spline->GetSplineLength() : Pricing.Lift->GetHeight();
+        const float LengthLimit = Pricing.Limit();
+        const bool bStartFloor = Pricing.HasFloorHole(0);
+        const bool bEndFloor = Pricing.HasFloorHole(1);
+        const auto Recipe = Hologram->GetRecipe();
+        const double Now = FPlatformTime::Seconds();
+        if (!FinalPlacement && CachedRouteQuote)
+        {
+            const auto& Quote = *CachedRouteQuote;
+            if (Quote.Hologram.Get() == Hologram && Quote.Recipe.Get() == Recipe.Get() &&
+                Quote.ExpiresAt > Now && Quote.Length == Length && Quote.LengthLimit == LengthLimit &&
+                Quote.bStartFloor == bStartFloor && Quote.bEndFloor == bEndFloor &&
+                Quote.Transform.Equals(Transform, 0.0) && Quote.LiftEndpoint == LiftEndpoint &&
+                (!Spline || Quote.SplinePoints == Spline->GetSplinePointsPosition().Points))
+            {
+                return Quote.Cost;
+            }
+        }
+
+        FPlacementCost Cost;
+        const int32 Multiplier = PreviewRouteMultiplier(Hologram, Pricing, Cost);
+        AppendCost(Cost.Sections, Hologram->GetBaseCost(), Multiplier);
+        if (!FinalPlacement)
+        {
+            auto& Quote = CachedRouteQuote.Emplace();
+            Quote.Hologram = Hologram;
+            Quote.Recipe = Recipe.Get();
+            if (Spline)
+            {
+                Quote.SplinePoints = Spline->GetSplinePointsPosition().Points;
+            }
+            Quote.Transform = Transform;
+            Quote.LiftEndpoint = LiftEndpoint;
+            Quote.Length = Length;
+            Quote.LengthLimit = LengthLimit;
+            Quote.bStartFloor = bStartFloor;
+            Quote.bEndFloor = bEndFloor;
+            // Moving obstacles and recipe unlocks can change a quote without a buildable event.
+            Quote.ExpiresAt = FPlatformTime::Seconds() + 0.25;
+            Quote.Cost = Cost;
+        }
+        return Cost;
+    }
+
+    FPlacementCost QuoteWithSupports(const AFGHologram* Hologram, const FRoutePricing& Pricing)
+    {
+        auto Cost = QuoteRoute(Hologram, Pricing);
+        Cost.Supports = NativeSupportCost(Hologram);
+        UFGInventoryLibrary::ConsolidateItemsAmount(Cost.Sections);
+        UFGInventoryLibrary::ConsolidateItemsAmount(Cost.Fittings);
+        UFGInventoryLibrary::ConsolidateItemsAmount(Cost.Supports);
+        return Cost;
+    }
+
+    void CapCost(TArray<FItemAmount>& Actual, const TArray<FItemAmount>& Quoted)
+    {
+        UFGInventoryLibrary::ConsolidateItemsAmount(Actual);
+        for (FItemAmount& Item : Actual)
+        {
+            const auto* Limit = Quoted.FindByPredicate([&Item](const FItemAmount& QuoteItem)
+            {
+                return QuoteItem.ItemClass == Item.ItemClass;
+            });
+            Item.Amount = Limit ? FMath::Min(Item.Amount, Limit->Amount) : 0;
+        }
+        Actual.RemoveAll([](const FItemAmount& Item) { return Item.Amount <= 0; });
+    }
+
+    void AddHoles(FRoutePurchase& Purchase, AFGCharacterPlayer* Player, uint64 LogId)
+    {
+        auto* Buildable = Purchase.Route;
+        if (!IsValid(Buildable) || !IsValid(Player))
+        {
+            return;
+        }
+        const float VanillaLengthLimit = Purchase.LengthLimit;
+        const FRoute Original(Buildable);
+        const UClass* RouteClass = Buildable->GetClass();
+        auto* OriginalLift = Original.Lift;
+        auto* OriginalPipe = Cast<AFGBuildablePipeline>(Buildable);
+        const bool bSplitLongSpline = Original.Spline && VanillaLengthLimit >= 2 * MinimumSplineEnd;
+        const auto EndHoles = OriginalLift ? OriginalLift->GetSnappedPassthroughs()
+            : OriginalPipe ? OriginalPipe->GetSnappedPassthroughs() : TArray<AFGBuildablePassthrough*>{};
+        const bool bStartFloor = EndHoles.IsValidIndex(0) && EndHoles[0];
+        const bool bEndFloor = EndHoles.IsValidIndex(1) && EndHoles[1];
+        const TGuardValue<bool> MeshLogGuard(bLogNewLiftMesh, Original.Lift != nullptr);
+        const auto Crossings = RouteCrossings(Original, VanillaLengthLimit, bStartFloor, bEndFloor);
+        TArray<FItemAmount> SupportCost = MoveTemp(Purchase.SupportCost);
+        if (LogId)
+        {
+            UE_LOG(LogAutomaticHolesCost, Display, TEXT("build id=%llu new_supports=%d cost=[%s]"),
+                LogId, Purchase.NewSupportCount, *FormatCost(SupportCost));
         }
         TArray<AFGBuildable*> Segments{Buildable};
         TArray<FPlacedHole> PlacedHoles;
@@ -1146,37 +1668,31 @@ namespace
                 }
 
                 const FRoute Route(Segments[Index]);
-                if (Route.Length < 2 * MinimumSegment)
-                {
-                    continue;
-                }
-                const float Offset = Route.ClosestOffset(Crossing.Center);
-                if (Offset < MinimumSegment || Offset > Route.Length - MinimumSegment ||
-                    FVector::DistSquared(Route.At(Offset), Crossing.Center) > FMath::Square(MatchDistance))
+                const auto Offset = CrossingOffset(Route, Crossing);
+                if (!Offset)
                 {
                     continue;
                 }
 
                 TArray<FItemAmount> Cost;
                 auto* Hole = Crossing.bLiftJoin
-                    ? BuildLiftJoin(Route, Crossing, Player, Inventory, CentralStorage, Cost)
-                    : BuildHole(Route, Crossing, Player, Inventory, Cost);
+                    ? BuildLiftJoin(Route, Crossing, Player, Cost) : BuildHole(Route, Crossing, Player, Cost);
                 if (!Hole && Crossing.bLiftJoin)
                 {
                     UE_LOG(LogAutomaticHoles, Warning, TEXT("Could not place a required lift join at %.0f cm."), Crossing.Offset);
                 }
                 if (Hole)
                 {
-                    const TArray<AFGBuildable*> Parts = SplitRoute(Route, Offset, Player, Hole, Crossing);
+                    const TArray<AFGBuildable*> Parts = SplitRoute(Route, *Offset, Player, Hole, Crossing);
                     if (Parts.Num() == 2 && IsValid(Parts[0]) && IsValid(Parts[1]))
                     {
                         Segments[Index] = Parts[0];
                         Segments.Insert(Parts[1], Index + 1);
                         PlacedHoles.Insert(FPlacedHole{Hole, Crossing}, Index);
-                        for (const FItemAmount& Item : Cost)
+                        if (LogId)
                         {
-                            UFGInventoryLibrary::GrabItemsFromInventoryAndCentralStorage(
-                                Inventory, CentralStorage, bInventoryFirst, Item.ItemClass, Item.Amount);
+                            UE_LOG(LogAutomaticHolesCost, Display, TEXT("build id=%llu fitting=%s cost=[%s]"),
+                                LogId, *GetNameSafe(Hole->GetClass()), *FormatCost(Cost));
                         }
                     }
                     else
@@ -1199,23 +1715,18 @@ namespace
             for (int32 Index = 0; Index < Segments.Num(); ++Index)
             {
                 const FRoute Route(Segments[Index]);
-                if (Route.Length <= VanillaLengthLimit)
-                {
-                    continue;
-                }
                 const bool bStartsAtFloor = Index == 0
-                    ? PipeEndHoles.IsValidIndex(0) && PipeEndHoles[0]
+                    ? bStartFloor
                     : PlacedHoles[Index - 1].Buildable && PlacedHoles[Index - 1].Crossing.bFloor;
                 const bool bEndsAtFloor = Index == Segments.Num() - 1
-                    ? PipeEndHoles.IsValidIndex(1) && PipeEndHoles[1]
+                    ? bEndFloor
                     : PlacedHoles[Index].Buildable && PlacedHoles[Index].Crossing.bFloor;
-                if (bStartsAtFloor && bEndsAtFloor)
+                const float Offset = DirectSplitOffset(Route.Length, VanillaLengthLimit, bStartsAtFloor, bEndsAtFloor);
+                if (Offset == 0)
                 {
                     continue;
                 }
-                // Allow for spline reparameterization when the engine rebuilds each half.
-                const float Offset = FMath::Min(VanillaLengthLimit - MatchDistance, Route.Length - MinimumSplineEnd);
-                const auto Parts = SplitSplineRoute(Route.Buildable, Offset, Player);
+                const auto Parts = SplitSplineRoute(Segments[Index], Offset, Player);
                 if (Parts.Num() == 2 && IsValid(Parts[0]) && IsValid(Parts[1]))
                 {
                     Segments[Index] = Parts[0];
@@ -1263,6 +1774,69 @@ namespace
         {
             LiftSubsystem->AddConveyor(Lift);
         }
+        auto* Inventory = Player->GetInventory();
+        if (Inventory && !Inventory->GetNoBuildCost())
+        {
+            TArray<FItemAmount> SectionCost;
+            for (auto* Segment : Segments)
+            {
+                const float Length = FRoute(Segment).Length;
+                TArray<FItemAmount> Cost;
+                if (Segment == Buildable)
+                {
+                    Cost = Purchase.UnsplitCost;
+                }
+                else
+                {
+                    AppendCost(Cost, Purchase.BaseCost,
+                        AFGBuildable::GetCostMultiplierForLength(Length, Purchase.CostLength));
+                }
+                if (LogId)
+                {
+                    UE_LOG(LogAutomaticHolesCost, Display, TEXT("build id=%llu section=%s length_cm=%.2f cost=[%s]"),
+                        LogId, *GetNameSafe(Segment->GetClass()), Length, *FormatCost(Cost));
+                }
+                SectionCost.Append(Cost);
+            }
+
+            const auto& Quote = Purchase.ApprovedCost;
+            const int32 PlacedFittings = PlacedHoles.Num() - DirectSplits;
+            if (Quote.PlannedFittings == 0)
+            {
+                SectionCost = MoveTemp(Purchase.UnsplitCost);
+            }
+            // Keep the finished route and absorb section and support costs above the approved quote.
+            CapCost(SectionCost, Quote.Sections);
+            CapCost(SupportCost, Quote.Supports);
+            SectionCost.Append(SupportCost);
+            if (PlacedFittings > 0)
+            {
+                SectionCost.Append(Quote.Fittings);
+            }
+            UFGInventoryLibrary::ConsolidateItemsAmount(SectionCost);
+            auto* Storage = AFGCentralStorageSubsystem::Get(Player->GetWorld());
+            for (FItemAmount& Item : SectionCost)
+            {
+                const int32 Available = Inventory->GetNumItems(Item.ItemClass) +
+                    (Storage ? Storage->GetNumItemsFromCentralStorage(Item.ItemClass) : 0);
+                Item.Amount = FMath::Min(Item.Amount, Available);
+            }
+            SectionCost.RemoveAll([](const FItemAmount& Item) { return Item.Amount <= 0; });
+            if (LogId)
+            {
+                UE_LOG(LogAutomaticHolesCost, Display,
+                    TEXT("build id=%llu planned_fittings=%d placed_fittings=%d fitting_quote=[%s] final_cost=[%s]"),
+                    LogId, Quote.PlannedFittings, PlacedFittings, *FormatCost(Quote.Fittings), *FormatCost(SectionCost));
+            }
+
+            const auto* PlayerState = Player->GetPlayerState<AFGPlayerState>();
+            const bool bInventoryFirst = PlayerState && PlayerState->GetTakeFromInventoryBeforeCentralStorage();
+            for (const FItemAmount& Item : SectionCost)
+            {
+                UFGInventoryLibrary::GrabItemsFromInventoryAndCentralStorage(
+                    Inventory, Storage, bInventoryFirst, Item.ItemClass, Item.Amount);
+            }
+        }
         if (!Crossings.IsEmpty() || DirectSplits > 0)
         {
             UE_LOG(LogAutomaticHoles, Log,
@@ -1293,35 +1867,113 @@ public:
                 RepairSavedLiftChains(Subsystem);
             }
         });
-        ConstructHook = SUBSCRIBE_METHOD_AFTER(AFGBuildableHologram::ConstructInstance,
-            [](AFGBuildable* Buildable, AFGBuildableHologram* Hologram, const FTransform&,
-                TArray<AActor*>&, FNetConstructionID, int32)
+        FinalPlacementHook = SUBSCRIBE_METHOD_VIRTUAL(UFGBuildGunStateBuild::Server_ConstructHologram_Implementation,
+            GetMutableDefault<UFGBuildGunStateBuild>(),
+            [](auto& Scope, UFGBuildGunStateBuild* State, FNetConstructionID ID, FConstructHologramMessage Message)
         {
-            if (!Buildable || !Buildable->HasAuthority() || Hologram->GetParentHologram() ||
-                Hologram->GetUpgradedActor() ||
-                (!Buildable->IsA<AFGBuildableConveyorBelt>() && !Buildable->IsA<AFGBuildableConveyorLift>() &&
-                    !Buildable->IsA<AFGBuildablePipeline>()))
+            CachedRouteQuote.Reset();
+            FFinalPlacement Placement;
+            const TGuardValue<FFinalPlacement*> Guard(FinalPlacement, &Placement);
+            Scope(State, ID, MoveTemp(Message));
+        });
+        BuildableAddedHook = SUBSCRIBE_METHOD(AFGBuildableSubsystem::AddBuildable,
+            [](auto&, AFGBuildableSubsystem*, AFGBuildable* Buildable)
+        {
+            if (Buildable && !Buildable->GetIsLightweightTemporary())
             {
+                CachedRouteQuote.Reset();
+            }
+        });
+        BuildableRemovedHook = SUBSCRIBE_METHOD(AFGBuildableSubsystem::RemoveBuildable,
+            [](auto&, AFGBuildableSubsystem*, AFGBuildable* Buildable)
+        {
+            if (Buildable && !Buildable->GetIsLightweightTemporary())
+            {
+                CachedRouteQuote.Reset();
+            }
+        });
+        LightweightAddedHook = SUBSCRIBE_METHOD(AFGLightweightBuildableSubsystem::AddFromBuildableInstanceData,
+            [](auto&, AFGLightweightBuildableSubsystem*, TSubclassOf<AFGBuildable>, FRuntimeBuildableInstanceData&,
+                bool, int32, uint16, AActor*, int32)
+        {
+            CachedRouteQuote.Reset();
+        });
+        LightweightRemovedHook = SUBSCRIBE_METHOD(AFGLightweightBuildableSubsystem::RemoveByInstanceIndex,
+            [](auto&, AFGLightweightBuildableSubsystem*, TSubclassOf<AFGBuildable>, int32)
+        {
+            CachedRouteQuote.Reset();
+        });
+        PurchaseHook = SUBSCRIBE_METHOD(UFGBuildGunStateBuild::InternalConstructHologram,
+            [](auto& Scope, UFGBuildGunStateBuild* State, FNetConstructionID ID)
+        {
+            auto* Hologram = State->GetHologram();
+            auto* Player = Hologram ? GetBuilder(Hologram) : nullptr;
+            const FInventoryCostLog Log(TEXT("build"), Player);
+            const FRoutePricing Pricing(Hologram);
+            const bool bShift = Pricing.IsSupported() && CanExtendRoute(Hologram);
+            if (Log.Id)
+            {
+                UE_LOG(LogAutomaticHolesCost, Display, TEXT("build id=%llu recipe=%s shift=%d native_unsplit_quote=[%s]"),
+                    Log.Id, *GetNameSafe(Hologram->GetRecipe().Get()), bShift, *FormatCost(Hologram->GetCost(true)));
+            }
+            if (!bShift)
+            {
+                if (Log.Id)
+                {
+                    Scope(State, ID);
+                }
                 return;
             }
-            auto* Player = GetBuilder(Hologram);
-            if (!IsShiftHeld(Player))
+
+            auto* Inventory = Player ? Player->GetInventory() : nullptr;
+            if (!Inventory)
             {
                 return;
             }
 
-            // Let the Build Gun finish recording the original build before a native split replaces it.
-            const auto* Lift = Cast<AFGConveyorLiftHologram>(Hologram);
-            auto* Pipe = Cast<AFGPipelineHologram>(Hologram);
-            const auto* Belt = Cast<AFGConveyorBeltHologram>(Hologram);
-            const float VanillaLengthLimit = Lift ? FAutomaticHolesLiftAccess::MaximumHeight(Lift)
-                : Pipe ? FAutomaticHolesPipeAccess::MaximumLength(Pipe) : Belt ? Belt->GetMaxSplineLength() : 0;
-            Buildable->GetWorld()->GetTimerManager().SetTimerForNextTick(
-                [Route = TWeakObjectPtr<AFGBuildable>(Buildable), Builder = TWeakObjectPtr<AFGCharacterPlayer>(Player),
-                 VanillaLengthLimit]()
+            FRoutePurchase Purchase{Hologram};
+            if (!Inventory->GetNoBuildCost())
             {
-                AddHoles(Route.Get(), Builder.Get(), VanillaLengthLimit);
-            });
+                Purchase.ApprovedCost = FinalPlacement && FinalPlacement->Hologram == Hologram
+                    ? MoveTemp(FinalPlacement->Quote) : QuoteWithSupports(Hologram, Pricing);
+            }
+            Purchase.BaseCost = Hologram->GetBaseCost();
+            Purchase.UnsplitCost = Hologram->GetCost(false);
+            Purchase.CostLength = Pricing.CostLength();
+            Purchase.LengthLimit = Pricing.Limit();
+            {
+                const TGuardValue<FRoutePurchase*> Guard(RoutePurchase, &Purchase);
+                Scope(State, ID);
+            }
+            // Native construction has recorded the route and its supports. Settle once from the
+            // finished pieces, without buying the temporary route or crediting any replaced pieces.
+            if (Purchase.bNativeChargeDeferred || Inventory->GetNoBuildCost())
+            {
+                AddHoles(Purchase, Player, Log.Id);
+            }
+        });
+        ConstructHook = SUBSCRIBE_METHOD_AFTER(AFGBuildableHologram::ConstructInstance,
+            [](AFGBuildable* Buildable, AFGBuildableHologram* Hologram, const FTransform&,
+                TArray<AActor*>&, FNetConstructionID, int32)
+        {
+            if (!RoutePurchase || !IsValid(Buildable) || !Buildable->HasAuthority())
+            {
+                return;
+            }
+            if (Hologram == RoutePurchase->Hologram && !Buildable->GetBlueprintProxy())
+            {
+                RoutePurchase->Route = Buildable;
+                return;
+            }
+            for (auto* Parent = Hologram->GetParentHologram(); Parent; Parent = Parent->GetParentHologram())
+            {
+                if (Parent == RoutePurchase->Hologram)
+                {
+                    ++RoutePurchase->NewSupportCount;
+                    RoutePurchase->SupportCost.Append(Hologram->GetCost(false));
+                    return;
+                }
+            }
         });
         LiftHeightHook = FAutomaticHolesLiftAccess::HookHeight(
             [](auto& Scope, AFGConveyorLiftHologram* Lift, const FHitResult& Hit, FRotator Rotation)
@@ -1428,70 +2080,159 @@ public:
                 }
             }
         });
-        LiftPlacementHook = SUBSCRIBE_METHOD(AFGHologram::ValidatePlacementAndCost,
+        PlacementCostHook = SUBSCRIBE_METHOD(AFGHologram::ValidatePlacementAndCost,
             [](auto& Scope, AFGHologram* Hologram, UFGInventoryComponent* Inventory)
         {
-            auto* Lift = Cast<AFGConveyorLiftHologram>(Hologram);
-            if (!Lift || !IsExtendedLift(Lift->GetHeight(), FAutomaticHolesLiftAccess::MaximumHeight(Lift)))
+            const FRoutePricing Pricing(Hologram);
+            const bool bShift = Pricing.IsSupported() && CanExtendRoute(Hologram);
+            if (Pricing.Lift && IsExtendedLift(Pricing.Lift->GetHeight(), Pricing.Limit()))
             {
-                return;
-            }
-
-            if (!CanExtendRoute(Lift))
-            {
-                if (!Lift->GetUpgradedActor() &&
-                    !(FAutomaticHolesLiftAccess::HasFloorHole(Lift, 0) && FAutomaticHolesLiftAccess::HasFloorHole(Lift, 1)))
+                if (!bShift)
                 {
-                    Lift->AddConstructDisqualifier(UFGCDConveyorTooLong::StaticClass());
+                    if (!Hologram->GetUpgradedActor() && !(Pricing.HasFloorHole(0) && Pricing.HasFloorHole(1)))
+                    {
+                        Hologram->AddConstructDisqualifier(UFGCDConveyorTooLong::StaticClass());
+                    }
+                    return;
                 }
-                return;
+                if (!GetLiftJoinRecipe(Hologram->GetWorld()))
+                {
+                    Hologram->AddConstructDisqualifier(UFGCDInvalidPlacement::StaticClass());
+                }
             }
-            else if (!GetLiftJoinRecipe(Lift->GetWorld()))
+            if (bShift)
             {
-                Lift->AddConstructDisqualifier(UFGCDInvalidPlacement::StaticClass());
+                const TGuardValue<const AFGHologram*> Guard(PricingHologram, Hologram);
+                Scope(Hologram, Inventory);
+                if (LogBuildCosts())
+                {
+                    TArray<TSubclassOf<UFGConstructDisqualifier>> Reasons;
+                    Hologram->GetConstructDisqualifiers(Reasons);
+                    const FString Names = FString::JoinBy(Reasons, TEXT(", "),
+                        [](TSubclassOf<UFGConstructDisqualifier> Reason) { return GetNameSafe(Reason.Get()); });
+                    FString Line = FString::Printf(TEXT("recipe=%s allowed=%d reasons=[%s]"),
+                        *GetNameSafe(Hologram->GetRecipe().Get()), Hologram->CanConstruct(), *Names);
+                    static FString Previous;
+                    if (Line != Previous)
+                    {
+                        UE_LOG(LogAutomaticHolesCost, Display, TEXT("shift_validation %s"), *Line);
+                        Previous = MoveTemp(Line);
+                    }
+                }
             }
-            const TGuardValue<bool> CostGuard(bIncludeExtendedLiftCost, true);
-            Scope(Hologram, Inventory);
         });
-        LiftCostDisplayHook = SUBSCRIBE_METHOD(UFGBuildGunStateBuild::GetHologramCost,
+        CostDisplayHook = SUBSCRIBE_METHOD(UFGBuildGunStateBuild::GetHologramCost,
             [](auto& Scope, const UFGBuildGunStateBuild* State)
         {
-            const auto* Lift = Cast<AFGConveyorLiftHologram>(State->GetHologram());
-            if (Lift && CanExtendRoute(Lift) &&
-                IsExtendedLift(Lift->GetHeight(), FAutomaticHolesLiftAccess::MaximumHeight(Lift)))
+            auto* Hologram = State->GetHologram();
+            const bool bPriceShift = FRoutePricing(Hologram).IsSupported() && CanExtendRoute(Hologram);
+            if (!bPriceShift)
             {
-                const TGuardValue<bool> CostGuard(bIncludeExtendedLiftCost, true);
-                Scope(State);
+                CachedRouteQuote.Reset();
+            }
+            if (bPriceShift || (LogBuildCosts() && Hologram))
+            {
+                const TGuardValue<const AFGHologram*> Guard(PricingHologram, bPriceShift ? Hologram : nullptr);
+                const auto Cost = Scope(State);
+                if (LogBuildCosts())
+                {
+                    FString Line = FString::Printf(TEXT("recipe=%s shift=%d cost=[%s]"),
+                        *GetNameSafe(Hologram->GetRecipe().Get()), IsShiftHeld(GetBuilder(Hologram)), *FormatCost(Cost));
+                    static FString Previous;
+                    if (Line != Previous)
+                    {
+                        UE_LOG(LogAutomaticHolesCost, Display, TEXT("hud %s"), *Line);
+                        Previous = MoveTemp(Line);
+                    }
+                }
             }
         });
-        LiftCostHook = SUBSCRIBE_METHOD_VIRTUAL(AFGHologram::GetCost, GetMutableDefault<AFGConveyorLiftHologram>(),
+        if (LogBuildCosts())
+        {
+            DismantleCostHook = SUBSCRIBE_METHOD_VIRTUAL(UFGBuildGunStateDismantle::Server_DismantleActors_Implementation,
+                GetMutableDefault<UFGBuildGunStateDismantle>(),
+                [](auto& Scope, UFGBuildGunStateDismantle* State, const TArray<AActor*>& Actors,
+                    const TArray<FDismantleLightweightBundle>& Bundles)
+            {
+                auto* Gun = State->GetBuildGun();
+                const FInventoryCostLog Log(TEXT("dismantle"), Gun ? Gun->GetInstigatorCharacter() : nullptr);
+                for (const auto* Actor : Actors)
+                {
+                    if (Actor)
+                    {
+                        UE_LOG(LogAutomaticHolesCost, Display, TEXT("dismantle id=%llu selected=%s"),
+                            Log.Id, *GetNameSafe(Actor->GetClass()));
+                    }
+                }
+                for (const auto& Bundle : Bundles)
+                {
+                    UE_LOG(LogAutomaticHolesCost, Display, TEXT("dismantle id=%llu selected=%s instances=%d"),
+                        Log.Id, *GetNameSafe(Bundle.BuildableClass.Get()), Bundle.RemovalIndices.Num());
+                }
+                const TGuardValue<uint64> Guard(DismantleLogId, Log.Id);
+                Scope(State, Actors, Bundles);
+            });
+            OverflowHook = SUBSCRIBE_METHOD(FDismantleHelpers::DropRefundOnGround,
+                [](auto& Scope, AActor* Actor, const FVector& Location, const TArray<FInventoryStack>& Refund,
+                    AFGCharacterPlayer* Player)
+            {
+                if (DismantleLogId && !bLoggingOverflow)
+                {
+                    LogOverflow(Refund);
+                    const TGuardValue<bool> Guard(bLoggingOverflow, true);
+                    Scope(Actor, Location, Refund, Player);
+                }
+            });
+            LightweightOverflowHook = SUBSCRIBE_METHOD(FDismantleHelpers::DropRefundOnGroundNoActor,
+                [](auto& Scope, UWorld* World, const FVector& Location, AActor* Ignore,
+                    const TArray<FInventoryStack>& Refund, AFGCharacterPlayer* Player)
+            {
+                if (DismantleLogId && !bLoggingOverflow)
+                {
+                    LogOverflow(Refund);
+                    const TGuardValue<bool> Guard(bLoggingOverflow, true);
+                    Scope(World, Location, Ignore, Refund, Player);
+                }
+            });
+        }
+        RouteCostHook = SUBSCRIBE_METHOD_VIRTUAL(AFGHologram::GetCost, GetMutableDefault<AFGBuildableHologram>(),
             [](auto& Scope, const AFGHologram* Hologram, bool bIncludeChildren)
         {
-            const auto* Lift = bIncludeExtendedLiftCost ? Cast<AFGConveyorLiftHologram>(Hologram) : nullptr;
-            if (!Lift)
+            const bool bDeferPurchase = RoutePurchase && RoutePurchase->Route &&
+                Hologram == RoutePurchase->Hologram && bIncludeChildren;
+            if (Hologram == ValidatingHole || bDeferPurchase)
             {
-                return;
-            }
-            UWorld* World = Lift->GetWorld();
-            const int32 Count = PlanLiftCrossings(World, Lift->GetActorLocation(), FAutomaticHolesLiftAccess::Endpoint(Lift),
-                Lift, FAutomaticHolesLiftAccess::MaximumHeight(Lift),
-                FAutomaticHolesLiftAccess::HasFloorHole(Lift, 0), FAutomaticHolesLiftAccess::HasFloorHole(Lift, 1)).Num();
-            if (Count == 0)
-            {
-                return;
-            }
-            const auto Recipe = GetLiftJoinRecipe(World);
-            if (Recipe)
-            {
-                auto Cost = Scope(Hologram, bIncludeChildren);
-                for (FItemAmount Item : UFGRecipe::GetIngredients(World, Recipe))
+                // The native call must construct the return array before SML can replace it.
+                Scope(Hologram, bIncludeChildren);
+                if (bDeferPurchase)
                 {
-                    Item.Amount *= Count;
-                    Cost.Add(Item);
+                    RoutePurchase->bNativeChargeDeferred = true;
                 }
-                UFGInventoryLibrary::ConsolidateItemsAmount(Cost);
-                Scope.Override(Cost);
+                Scope.Override(TArray<FItemAmount>{});
+                return;
             }
+            if (Hologram != PricingHologram || !bIncludeChildren || Hologram->IsDisabled())
+            {
+                return;
+            }
+            const FRoutePricing Pricing(Hologram);
+            const auto* Spline = Pricing.Spline();
+            if (!Pricing.IsSupported() || (!Pricing.Lift && (!Spline || Spline->GetNumberOfSplinePoints() < 2)))
+            {
+                return;
+            }
+            Scope(Hologram, bIncludeChildren);
+            auto Quote = QuoteWithSupports(Hologram, Pricing);
+            TArray<FItemAmount> Cost = Quote.Sections;
+            Cost.Append(Quote.Fittings);
+            Cost.Append(Quote.Supports);
+            if (FinalPlacement)
+            {
+                FinalPlacement->Hologram = Hologram;
+                FinalPlacement->Quote = MoveTemp(Quote);
+            }
+            UFGInventoryLibrary::ConsolidateItemsAmount(Cost);
+            Scope.Override(Cost);
         });
         ClearanceHook = SUBSCRIBE_METHOD_VIRTUAL(AFGHologram::ShouldIgnoreClearanceCheckForActor,
             GetMutableDefault<AFGBuildableHologram>(), [](auto& Scope, const AFGHologram* Hologram, AActor* Actor)
@@ -1524,6 +2265,13 @@ public:
     {
 #if !WITH_EDITOR && !UE_SERVER
         UNSUBSCRIBE_METHOD(AFGBuildableSubsystem::TickFactory, FactoryTickHook);
+        UNSUBSCRIBE_METHOD(UFGBuildGunStateBuild::InternalConstructHologram, PurchaseHook);
+        UNSUBSCRIBE_METHOD(UFGBuildGunStateBuild::Server_ConstructHologram_Implementation, FinalPlacementHook);
+        UNSUBSCRIBE_METHOD(AFGBuildableSubsystem::AddBuildable, BuildableAddedHook);
+        UNSUBSCRIBE_METHOD(AFGBuildableSubsystem::RemoveBuildable, BuildableRemovedHook);
+        UNSUBSCRIBE_METHOD(AFGLightweightBuildableSubsystem::AddFromBuildableInstanceData, LightweightAddedHook);
+        UNSUBSCRIBE_METHOD(AFGLightweightBuildableSubsystem::RemoveByInstanceIndex, LightweightRemovedHook);
+        CachedRouteQuote.Reset();
         UNSUBSCRIBE_METHOD(AFGBuildableHologram::ConstructInstance, ConstructHook);
         FAutomaticHolesLiftAccess::UnhookHeight(LiftHeightHook);
         UNSUBSCRIBE_METHOD_EXPLICIT(FPlayerInputKey, APlayerController::InputKey, RouteScrollHook);
@@ -1532,9 +2280,15 @@ public:
         FAutomaticHolesBeltAccess::UnhookValidation(BeltValidationHook);
         FAutomaticHolesBeltAccess::UnhookPreview(BeltPreviewHook);
         UNSUBSCRIBE_METHOD(UFGBuildGunStateBuild::GetBuildGunRangeOverride_Implementation, AimRangeHook);
-        UNSUBSCRIBE_METHOD(AFGHologram::ValidatePlacementAndCost, LiftPlacementHook);
-        UNSUBSCRIBE_METHOD(UFGBuildGunStateBuild::GetHologramCost, LiftCostDisplayHook);
-        UNSUBSCRIBE_METHOD(AFGHologram::GetCost, LiftCostHook);
+        UNSUBSCRIBE_METHOD(AFGHologram::ValidatePlacementAndCost, PlacementCostHook);
+        UNSUBSCRIBE_METHOD(UFGBuildGunStateBuild::GetHologramCost, CostDisplayHook);
+        if (LogBuildCosts())
+        {
+            UNSUBSCRIBE_METHOD(UFGBuildGunStateDismantle::Server_DismantleActors_Implementation, DismantleCostHook);
+            UNSUBSCRIBE_METHOD(FDismantleHelpers::DropRefundOnGround, OverflowHook);
+            UNSUBSCRIBE_METHOD(FDismantleHelpers::DropRefundOnGroundNoActor, LightweightOverflowHook);
+        }
+        UNSUBSCRIBE_METHOD(AFGHologram::GetCost, RouteCostHook);
         UNSUBSCRIBE_METHOD(AFGHologram::ShouldIgnoreClearanceCheckForActor, ClearanceHook);
         UNSUBSCRIBE_METHOD(IAbstractInstanceInterface::Execute_GetActorLightweightInstanceData, LiftMeshHook);
 #endif
@@ -1543,6 +2297,12 @@ public:
 private:
     TWeakObjectPtr<AFGBuildableSubsystem> RepairedSubsystem;
     FDelegateHandle FactoryTickHook;
+    FDelegateHandle PurchaseHook;
+    FDelegateHandle FinalPlacementHook;
+    FDelegateHandle BuildableAddedHook;
+    FDelegateHandle BuildableRemovedHook;
+    FDelegateHandle LightweightAddedHook;
+    FDelegateHandle LightweightRemovedHook;
     FDelegateHandle ConstructHook;
     FDelegateHandle LiftHeightHook;
     FDelegateHandle RouteScrollHook;
@@ -1551,9 +2311,12 @@ private:
     FDelegateHandle BeltValidationHook;
     FDelegateHandle BeltPreviewHook;
     FDelegateHandle AimRangeHook;
-    FDelegateHandle LiftPlacementHook;
-    FDelegateHandle LiftCostDisplayHook;
-    FDelegateHandle LiftCostHook;
+    FDelegateHandle PlacementCostHook;
+    FDelegateHandle CostDisplayHook;
+    FDelegateHandle DismantleCostHook;
+    FDelegateHandle OverflowHook;
+    FDelegateHandle LightweightOverflowHook;
+    FDelegateHandle RouteCostHook;
     FDelegateHandle ClearanceHook;
     FDelegateHandle LiftMeshHook;
 };
