@@ -5,6 +5,8 @@
 #include "Buildables/FGBuildableConveyorLift.h"
 #include "Buildables/FGBuildableFoundation.h"
 #include "Buildables/FGBuildablePassthrough.h"
+#include "Buildables/FGBuildablePassthroughPipeHyper.h"
+#include "Buildables/FGBuildablePipeHyper.h"
 #include "Buildables/FGBuildablePipeline.h"
 #include "Buildables/FGBuildableWall.h"
 #include "Buildables/FGBuildableWallPassthrough.h"
@@ -94,7 +96,10 @@ public:
     static bool HasFloorHole(const AFGPipelineHologram* Hologram, int32 Index)
     {
         const auto& Holes = Hologram->mSnappedPassthroughs;
-        return Holes.IsValidIndex(Index) && Holes[Index];
+        const auto* Connection = Hologram->mSnappedConnectionComponents[Index].Get();
+        const auto* Target = Connection ? Connection->GetOwner() : nullptr;
+        return (Holes.IsValidIndex(Index) && Holes[Index]) ||
+            (Target && Target->IsA<AFGBuildablePassthroughPipeHyper>());
     }
 
     template<typename HandlerType>
@@ -438,6 +443,7 @@ namespace
         AFGBuildable* Buildable = nullptr;
         bool bBelt;
         bool bPipe;
+        bool bHypertube;
         bool bLift;
         const USplineComponent* Spline = nullptr;
         AFGBuildableConveyorLift* Lift = nullptr;
@@ -446,13 +452,14 @@ namespace
 
         explicit FRoute(AFGBuildable* Buildable)
             : Actor(Buildable), Buildable(Buildable), bBelt(Buildable->IsA<AFGBuildableConveyorBelt>()),
-              bPipe(Buildable->IsA<AFGBuildablePipeline>()), bLift(Buildable->IsA<AFGBuildableConveyorLift>())
+              bPipe(Buildable->IsA<AFGBuildablePipeline>()), bHypertube(Buildable->IsA<AFGBuildablePipeHyper>()),
+              bLift(Buildable->IsA<AFGBuildableConveyorLift>())
         {
             if (const auto* Belt = Cast<AFGBuildableConveyorBelt>(Buildable))
             {
                 Spline = Belt->GetSplineComponent();
             }
-            else if (const auto* Pipe = Cast<AFGBuildablePipeline>(Buildable))
+            else if (const auto* Pipe = Cast<AFGBuildablePipeBase>(Buildable))
             {
                 Spline = Pipe->GetSplineComponent();
             }
@@ -469,7 +476,9 @@ namespace
 
         FRoute(const AFGHologram* Hologram, const USplineComponent* InSpline)
             : Actor(Hologram), bBelt(Hologram->IsA<AFGConveyorBeltHologram>()),
-              bPipe(Hologram->IsA<AFGPipelineHologram>()), bLift(Hologram->IsA<AFGConveyorLiftHologram>()),
+              bPipe(Hologram->IsA<AFGPipelineHologram>()),
+              bHypertube(Hologram->GetBuildClass() && Hologram->GetBuildClass()->IsChildOf<AFGBuildablePipeHyper>()),
+              bLift(Hologram->IsA<AFGConveyorLiftHologram>()),
               Spline(InSpline), Length(Spline ? Spline->GetSplineLength() : CastChecked<AFGConveyorLiftHologram>(Hologram)->GetHeight())
         {
         }
@@ -764,7 +773,7 @@ namespace
             const float Offset = (Entry.Offset + Exit->Offset) / 2;
             const FVector Center = Route.At(Offset);
             // A face can be near an endpoint even when both sections reach the minimum length at the split.
-            const bool bPipeFloor = Route.bPipe && bFloor;
+            const bool bPipeFloor = (Route.bPipe || Route.bHypertube) && bFloor;
             const float SplitOffset = bPipeFloor ? Route.ClosestOffset(Center) : Offset;
             const bool bUseSplitOffset = bBelt || bPipeFloor;
             const float FirstOffset = bUseSplitOffset ? SplitOffset : Entry.Offset;
@@ -797,8 +806,14 @@ namespace
         return Crossings;
     }
 
-    const TCHAR* HoleRecipe(const FCrossing& Crossing, bool bPipe)
+    const TCHAR* HoleRecipe(const FCrossing& Crossing, bool bPipe, bool bHypertube = false)
     {
+        if (bHypertube)
+        {
+            return Crossing.bFloor
+                ? TEXT("/Game/FactoryGame/Buildable/Factory/FoundationPassthrough/Recipe_FoundationPassthrough_Hypertube.Recipe_FoundationPassthrough_Hypertube_C")
+                : TEXT("/Game/FactoryGame/Recipes/Buildings/Recipe_HyperTubeWallHole.Recipe_HyperTubeWallHole_C");
+        }
         if (Crossing.bFloor)
         {
             return bPipe
@@ -917,7 +932,7 @@ namespace
         for (TActorIterator<AFGBuildable> Hole(World, HoleClass); Hole; ++Hole)
         {
             const FVector Difference = Hole->GetActorLocation() - Center;
-            const auto* FloorHole = Cast<AFGBuildablePassthrough>(*Hole);
+            const auto* FloorHole = Cast<AFGBuildablePassthroughBase>(*Hole);
             if (bFloor && FloorHole)
             {
                 if (Difference.SizeSquared2D() < FMath::Square(MatchDistance) &&
@@ -1021,7 +1036,7 @@ namespace
 
         UWorld* World = Player->GetWorld();
         const auto* Recipes = AFGRecipeManager::Get(World);
-        auto Recipe = LoadClass<UFGRecipe>(nullptr, HoleRecipe(Crossing, Route.bPipe));
+        auto Recipe = LoadClass<UFGRecipe>(nullptr, HoleRecipe(Crossing, Route.bPipe, Route.bHypertube));
         if (!Recipes || !Recipe)
         {
             UE_LOG(LogAutomaticHoles, Warning, TEXT("Could not resolve a vanilla hole recipe for %s at %.0f cm."),
@@ -1099,11 +1114,155 @@ namespace
     const FPendingLiftFloor* PendingLiftFloor = nullptr;
     bool bLogNewLiftMesh = false;
 
+    UFGPipeConnectionComponentBase* TubeEnd(AFGBuildablePipeHyper* Tube, int32 Index)
+    {
+        return Cast<UFGPipeConnectionComponentBase>(
+            Index == 0 ? Tube->GetSplineConnection0() : Tube->GetSplineConnection1());
+    }
+
+    bool HasTubeFloorHole(AFGBuildablePipeHyper* Tube, int32 Index)
+    {
+        const auto* End = TubeEnd(Tube, Index);
+        const auto* Connected = End ? End->GetConnection() : nullptr;
+        const auto* Target = Connected ? Connected->GetOwner() : nullptr;
+        return Target && Target->IsA<AFGBuildablePassthroughPipeHyper>();
+    }
+
+    TArray<AFGBuildable*> SplitHypertube(AFGBuildablePipeHyper* Tube, float Offset,
+        AFGCharacterPlayer* Player, AFGBuildablePassthroughPipeHyper* Floor = nullptr)
+    {
+        auto* Subsystem = AFGBuildableSubsystem::Get(Tube->GetWorld());
+        auto* OldStart = TubeEnd(Tube, 0);
+        auto* OldEnd = TubeEnd(Tube, 1);
+        const FRoute Route(Tube);
+        if (!Subsystem || !OldStart || !OldEnd || !Route.Spline)
+        {
+            return {};
+        }
+
+        UFGPipeConnectionComponentBase* FloorStart = nullptr;
+        UFGPipeConnectionComponentBase* FloorEnd = nullptr;
+        float FirstCut = Offset;
+        float SecondCut = Offset;
+        if (Floor)
+        {
+            FloorStart = Floor->GetConnection0();
+            FloorEnd = Floor->GetConnection1();
+            if (!FloorStart || !FloorEnd || FloorStart->GetConnection() || FloorEnd->GetConnection())
+            {
+                return {};
+            }
+            FirstCut = Route.ClosestOffset(FloorStart->GetConnectorLocation());
+            SecondCut = Route.ClosestOffset(FloorEnd->GetConnectorLocation());
+            if (FirstCut > SecondCut)
+            {
+                Swap(FirstCut, SecondCut);
+                Swap(FloorStart, FloorEnd);
+            }
+            if (FirstCut < MinimumSegment || SecondCut > Route.Length - MinimumSegment)
+            {
+                return {};
+            }
+        }
+
+        TArray<FSplinePointData> Left, Right;
+        FSplineUtils::SplitSplineAtDistance(Route.Spline, FirstCut, Left, Right);
+        if (Floor)
+        {
+            TArray<FSplinePointData> Discarded;
+            Right.Reset();
+            FSplineUtils::SplitSplineAtDistance(Route.Spline, SecondCut, Discarded, Right);
+        }
+        if (Left.Num() < 2 || Right.Num() < 2)
+        {
+            return {};
+        }
+
+        const FTransform LeftTransform = Route.Spline->GetComponentTransform();
+        FTransform RightTransform = LeftTransform;
+        RightTransform.SetLocation(Route.At(SecondCut));
+        if (Floor)
+        {
+            Left.Last().Location = LeftTransform.InverseTransformPosition(FloorStart->GetConnectorLocation());
+            Right[0].Location = RightTransform.InverseTransformPosition(FloorEnd->GetConnectorLocation());
+            Left.Last().ArriveTangent = LeftTransform.InverseTransformVectorNoScale(-FloorStart->GetConnectorNormal()) *
+                Left.Last().ArriveTangent.Size();
+            Right[0].LeaveTangent = RightTransform.InverseTransformVectorNoScale(FloorEnd->GetConnectorNormal()) *
+                Right[0].LeaveTangent.Size();
+        }
+
+        const auto SpawnSection = [&](const FTransform& Transform, TArray<FSplinePointData>& Points)
+        {
+            auto* Section = Cast<AFGBuildablePipeHyper>(Subsystem->BeginSpawnBuildable(Tube->GetClass(), Transform));
+            if (Section)
+            {
+                Section->SetBuiltWithRecipe(Tube->GetBuiltWithRecipe());
+                Section->GetCustomizationData_Native() = Tube->GetCustomizationData_Native();
+                Section->SetBuildEffectInstigator(Player);
+                *Section->GetMutableSplinePointData() = MoveTemp(Points);
+                Section->FinishSpawning(Transform);
+            }
+            return Section;
+        };
+
+        auto* First = SpawnSection(LeftTransform, Left);
+        auto* Second = SpawnSection(RightTransform, Right);
+        auto* FirstStart = IsValid(First) ? TubeEnd(First, 0) : nullptr;
+        auto* FirstEnd = IsValid(First) ? TubeEnd(First, 1) : nullptr;
+        auto* SecondStart = IsValid(Second) ? TubeEnd(Second, 0) : nullptr;
+        auto* SecondEnd = IsValid(Second) ? TubeEnd(Second, 1) : nullptr;
+        if (!FirstStart || !FirstEnd || !SecondStart || !SecondEnd ||
+            !First->GetSplineComponent() || !Second->GetSplineComponent() ||
+            First->GetSplineComponent()->GetSplineLength() >= Route.Length ||
+            Second->GetSplineComponent()->GetSplineLength() >= Route.Length ||
+            FirstStart->GetConnection() || FirstEnd->GetConnection() ||
+            SecondStart->GetConnection() || SecondEnd->GetConnection())
+        {
+            if (IsValid(First))
+            {
+                First->Destroy();
+            }
+            if (IsValid(Second))
+            {
+                Second->Destroy();
+            }
+            return {};
+        }
+
+        auto* OuterStart = OldStart->GetConnection();
+        auto* OuterEnd = OldEnd->GetConnection();
+        OldStart->ClearConnection();
+        OldEnd->ClearConnection();
+        if (OuterStart)
+        {
+            FirstStart->SetConnection(OuterStart == OldEnd ? SecondEnd : OuterStart);
+        }
+        if (OuterEnd && OuterEnd != OldStart)
+        {
+            SecondEnd->SetConnection(OuterEnd);
+        }
+        if (Floor)
+        {
+            FirstEnd->SetConnection(FloorStart);
+            SecondStart->SetConnection(FloorEnd);
+        }
+        else
+        {
+            FirstEnd->SetConnection(SecondStart);
+        }
+        Tube->Destroy();
+        return {First, Second};
+    }
+
     TArray<AFGBuildable*> SplitSplineRoute(AFGBuildable* Buildable, float Offset, AFGCharacterPlayer* Player)
     {
         if (auto* Belt = Cast<AFGBuildableConveyorBelt>(Buildable))
         {
             return TArray<AFGBuildable*>(AFGBuildableConveyorBelt::Split(Belt, Offset, true));
+        }
+        if (auto* Tube = Cast<AFGBuildablePipeHyper>(Buildable))
+        {
+            return SplitHypertube(Tube, Offset, Player);
         }
         return TArray<AFGBuildable*>(
             AFGBuildablePipeline::Split(CastChecked<AFGBuildablePipeline>(Buildable), Offset, true, Player));
@@ -1112,6 +1271,13 @@ namespace
     TArray<AFGBuildable*> SplitRoute(const FRoute& Route, float Offset, AFGCharacterPlayer* Player,
         AFGBuildable* Hole, const FCrossing& Crossing)
     {
+        // At wall holes the tube ends join directly, as they do when snapped by hand.
+        if (Route.bHypertube && Crossing.bFloor)
+        {
+            auto* Floor = Cast<AFGBuildablePassthroughPipeHyper>(Hole);
+            return Floor ? SplitHypertube(CastChecked<AFGBuildablePipeHyper>(Route.Buildable), Offset, Player, Floor)
+                : TArray<AFGBuildable*>{};
+        }
         if (Route.Lift)
         {
             const float SignedOffset = FMath::CopySign(Offset, Route.Lift->GetTopTransform().GetTranslation().Z);
@@ -1701,11 +1867,12 @@ namespace
         const UClass* RouteClass = Buildable->GetClass();
         auto* OriginalLift = Original.Lift;
         auto* OriginalPipe = Cast<AFGBuildablePipeline>(Buildable);
+        auto* OriginalTube = Cast<AFGBuildablePipeHyper>(Buildable);
         const bool bSplitLongSpline = Original.Spline && VanillaLengthLimit >= 2 * MinimumSplineEnd;
         const auto EndHoles = OriginalLift ? OriginalLift->GetSnappedPassthroughs()
             : OriginalPipe ? OriginalPipe->GetSnappedPassthroughs() : TArray<AFGBuildablePassthrough*>{};
-        const bool bStartFloor = EndHoles.IsValidIndex(0) && EndHoles[0];
-        const bool bEndFloor = EndHoles.IsValidIndex(1) && EndHoles[1];
+        const bool bStartFloor = OriginalTube ? HasTubeFloorHole(OriginalTube, 0) : EndHoles.IsValidIndex(0) && EndHoles[0];
+        const bool bEndFloor = OriginalTube ? HasTubeFloorHole(OriginalTube, 1) : EndHoles.IsValidIndex(1) && EndHoles[1];
         const TGuardValue<bool> MeshLogGuard(bLogNewLiftMesh, Original.Lift != nullptr);
         const auto Crossings = RouteCrossings(Original, VanillaLengthLimit, bStartFloor, bEndFloor);
         TArray<FItemAmount> SupportCost = MoveTemp(Purchase.SupportCost);
@@ -1823,7 +1990,7 @@ namespace
         for (int32 Index = 0; Index < PlacedHoles.Num(); ++Index)
         {
             const FPlacedHole& Hole = PlacedHoles[Index];
-            if (Hole.Buildable)
+            if (Hole.Buildable && !OriginalTube)
             {
                 AttachSplit(Hole.Buildable, Hole.Crossing, Segments[Index], Segments[Index + 1]);
             }
@@ -1832,6 +1999,7 @@ namespace
         {
             LiftSubsystem->AddConveyor(Lift);
         }
+        const int32 PlacedFittings = PlacedHoles.Num() - DirectSplits;
         auto* Inventory = Player->GetInventory();
         if (Inventory && !Inventory->GetNoBuildCost())
         {
@@ -1858,7 +2026,6 @@ namespace
             }
 
             const auto& Quote = Purchase.ApprovedCost;
-            const int32 PlacedFittings = PlacedHoles.Num() - DirectSplits;
             if (Quote.PlannedFittings == 0)
             {
                 SectionCost = MoveTemp(Purchase.UnsplitCost);
@@ -1899,7 +2066,7 @@ namespace
         {
             UE_LOG(LogAutomaticHoles, Log,
                 TEXT("Shift build [%s] checked %.0f cm, placed %d of %d planned hole(s), and made %d direct join(s)."),
-                *RouteClass->GetName(), Original.Length, PlacedHoles.Num() - DirectSplits, Crossings.Num(), DirectSplits);
+                *RouteClass->GetName(), Original.Length, PlacedFittings, Crossings.Num(), DirectSplits);
         }
         else
         {
