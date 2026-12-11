@@ -172,6 +172,8 @@ namespace
     constexpr float MinimumLiftEnd = 400.0f;
     constexpr float MinimumSplineEnd = 400.0f;
     constexpr double MinimumWallAlignment = 0.17;
+    constexpr double MinimumFloorAlignment = 0.7;
+    constexpr double FoundationSeamTolerance = 1.0;
     constexpr float JoinThickness = 100.0f;
     constexpr int32 FittingsPerExtra = 10;
 
@@ -494,6 +496,7 @@ namespace
         FVector WallAxis = FVector::ZeroVector;
         bool bOverlappingWalls = false;
         bool bSampledBeltOpening = false;
+        TArray<FHitResult, TInlineAllocator<1>> AlternateFloorHits;
     };
 
     struct FPlacedHole
@@ -572,7 +575,8 @@ namespace
             FirstTransform.Equals(ReversedTransform, KINDA_SMALL_NUMBER);
     }
 
-    TArray<FCrossing> FindLiftCrossings(UWorld* World, const FVector& Start, const FVector& End, const AActor* Lift)
+    TArray<FCrossing> FindLiftCrossings(UWorld* World, const FVector& Start, const FVector& End,
+        const AActor* Lift)
     {
         TArray<FCrossing> Crossings;
         const float Length = FMath::Abs(End.Z - Start.Z);
@@ -610,8 +614,9 @@ namespace
 
             const FTransform& Transform = Foundation->GetActorTransform();
             const FVector LocalPoint = Transform.InverseTransformPosition(Midpoint);
-            if (FMath::Abs(LocalPoint.X) >= Foundation->mDepth / 2 ||
-                FMath::Abs(LocalPoint.Y) >= Foundation->mWidth / 2 || Foundation->mHeight <= 0)
+            const double OutsideX = FMath::Abs(LocalPoint.X) - Foundation->mDepth / 2;
+            const double OutsideY = FMath::Abs(LocalPoint.Y) - Foundation->mWidth / 2;
+            if (OutsideX > FoundationSeamTolerance || OutsideY > FoundationSeamTolerance || Foundation->mHeight <= 0)
             {
                 continue;
             }
@@ -629,11 +634,29 @@ namespace
 
             // The vanilla floor hologram snaps to a foundation surface. Aim at its top face
             // regardless of lift direction so the native placement also resolves its thickness.
-            FHitResult Hit(Foundation, Overlap.GetComponent(), Face, FVector::UpVector);
+            constexpr double FaceInset = 0.1;
+            const double HalfDepth = FMath::Max(0.0, Foundation->mDepth / 2.0 - FaceInset);
+            const double HalfWidth = FMath::Max(0.0, Foundation->mWidth / 2.0 - FaceInset);
+            const FVector HitPoint = Transform.TransformPosition(FVector(
+                FMath::Clamp(LocalPoint.X, -HalfDepth, HalfDepth),
+                FMath::Clamp(LocalPoint.Y, -HalfWidth, HalfWidth), Foundation->mHeight / 2));
+            FHitResult Hit(Foundation, Overlap.GetComponent(), HitPoint, FVector::UpVector);
             Hit.bBlockingHit = true;
-            Hit.TraceStart = Face + FVector::UpVector * 10;
-            Hit.TraceEnd = Center;
-            Crossings.Add({Hit, Center, Offset, true});
+            Hit.TraceStart = HitPoint + FVector::UpVector * 10;
+            Hit.TraceEnd = HitPoint - FVector::UpVector * HalfThickness;
+            // A seam is one lift split with multiple possible native snap targets.
+            if (auto* Crossing = Crossings.FindByPredicate([&Center, &Face](const FCrossing& Candidate)
+            {
+                return Candidate.Center.Equals(Center, FoundationSeamTolerance) &&
+                    FMath::IsNearlyEqual(Candidate.Entry.ImpactPoint.Z, Face.Z, FoundationSeamTolerance);
+            }))
+            {
+                Crossing->AlternateFloorHits.Add(Hit);
+            }
+            else
+            {
+                Crossings.Add({Hit, Center, Offset, true});
+            }
         }
         Crossings.Sort([](const FCrossing& Left, const FCrossing& Right) { return Left.Offset < Right.Offset; });
         return Crossings;
@@ -647,7 +670,7 @@ namespace
         if (const auto* Floor = Cast<AFGBuildableFoundation>(Actor))
         {
             return !Route.bBelt && !Floor->mIsFrame &&
-                FMath::IsNearlyZero(Floor->mElevation) && FMath::Abs(Normal.Z) > 0.95 && Alignment > 0.7;
+                FMath::IsNearlyZero(Floor->mElevation) && FMath::Abs(Normal.Z) > 0.95 && Alignment > MinimumFloorAlignment;
         }
         if (const auto* Wall = Cast<AFGBuildableWall>(Actor))
         {
@@ -723,10 +746,13 @@ namespace
             }
 
             const float Offset = (Entry.Offset + Exit->Offset) / 2;
-            // The belt splits at the center of the wall. A face can be close to
-            // an endpoint even when there is room for both resulting sections.
-            const float FirstOffset = bBelt ? Offset : Entry.Offset;
-            const float LastOffset = bBelt ? Offset : Exit->Offset;
+            const FVector Center = Route.At(Offset);
+            // A face can be near an endpoint even when both sections reach the minimum length at the split.
+            const bool bPipeFloor = Route.bPipe && bFloor;
+            const float SplitOffset = bPipeFloor ? Route.ClosestOffset(Center) : Offset;
+            const bool bUseSplitOffset = bBelt || bPipeFloor;
+            const float FirstOffset = bUseSplitOffset ? SplitOffset : Entry.Offset;
+            const float LastOffset = bUseSplitOffset ? SplitOffset : Exit->Offset;
             if (FirstOffset < MinimumSegment || LastOffset > Route.Length - MinimumSegment ||
                 Crossings.ContainsByPredicate([Offset](const FCrossing& Other)
                 {
@@ -735,7 +761,7 @@ namespace
             {
                 continue;
             }
-            FCrossing Crossing{Entry.Hit, Route.At(Offset), Offset, bFloor};
+            FCrossing Crossing{Entry.Hit, Center, Offset, bFloor};
             Crossing.bSampledBeltOpening = bSampleBeltOpening;
             if (!Crossing.bFloor)
             {
@@ -897,10 +923,82 @@ namespace
     const AActor* RouteToIgnore = nullptr;
     const AActor* WallLayerToIgnore = nullptr;
 
+    AFGHologram* PrepareHoleAt(const FRoute& Route, const FCrossing& Crossing, AFGCharacterPlayer* Player,
+        const TSubclassOf<UFGRecipe>& Recipe, const FVector& HoleCenter, const FHitResult& PlacementHit)
+    {
+        AFGHologram* Hole = AFGHologram::SpawnHologramFromRecipe(Recipe, Player, PlacementHit.Location, Player);
+        if (!Hole)
+        {
+            UE_LOG(LogAutomaticHoles, Warning, TEXT("Could not spawn the vanilla hole hologram [%s] at %.0f cm."),
+                *Recipe->GetName(), Crossing.Offset);
+            return nullptr;
+        }
+        bool bValid = false;
+        ON_SCOPE_EXIT
+        {
+            if (!bValid)
+            {
+                Hole->Destroy();
+            }
+        };
+
+        // The Build Gun resets the spawn-time disqualifier before updating and validating placement.
+        Hole->ResetConstructDisqualifiers();
+        if (!Hole->IsValidHitResult(PlacementHit))
+        {
+            UE_LOG(LogAutomaticHoles, Verbose, TEXT("Hole hologram [%s] rejected the crossing surface at %.0f cm."),
+                *Recipe->GetName(), Crossing.Offset);
+            return nullptr;
+        }
+        Hole->UpdateHologramPlacement(PlacementHit);
+
+        const FVector Normal = PlacementHit.ImpactNormal;
+        // The rectangular conveyor frame stays upright, even when the belt slopes.
+        const FVector PathAxis = Route.bBelt ? Crossing.WallAxis.GetSafeNormal2D() : Crossing.WallAxis;
+        if (auto* WallHole = Cast<AFGWallPassthroughHologram>(Hole);
+            WallHole && !PathAxis.IsZero() && FMath::Abs(FVector::DotProduct(PathAxis, Normal)) < 0.99)
+        {
+            // Project the native depth onto the route axis so the rotated fitting still spans the wall.
+            const FVector Axis = FVector::DotProduct(PathAxis, Hole->GetActorForwardVector()) < 0 ? -PathAxis : PathAxis;
+            FAutomaticHolesWallAccess::AdjustDepth(WallHole, FMath::Abs(FVector::DotProduct(Axis, Normal)));
+            Hole->SetActorLocationAndRotation(HoleCenter, Axis.Rotation());
+            Hole->PostHologramPlacement(PlacementHit, false);
+        }
+        else
+        {
+            // Keep the native snap depth and remove the grid offset along the surface.
+            const FVector Adjustment = FVector::VectorPlaneProject(HoleCenter - Hole->GetActorLocation(), Normal);
+            Hole->SetActorLocation(Hole->GetActorLocation() + Adjustment);
+        }
+        {
+            const TGuardValue<const AFGHologram*> HoleGuard(ValidatingHole, Hole);
+            const TGuardValue<const AActor*> RouteGuard(RouteToIgnore, Route.Actor);
+            const TGuardValue<const AActor*> WallGuard(WallLayerToIgnore,
+                Crossing.bOverlappingWalls ? Crossing.Entry.GetActor() : nullptr);
+            // Affordability is checked for the complete route by the Build Gun.
+            Hole->ValidatePlacementAndCost(Player->GetInventory());
+        }
+        if (!Hole->CanConstruct())
+        {
+            if (UE_LOG_ACTIVE(LogAutomaticHoles, Verbose))
+            {
+                TArray<TSubclassOf<UFGConstructDisqualifier>> Reasons;
+                Hole->GetConstructDisqualifiers(Reasons);
+                const FString ReasonNames = FString::JoinBy(Reasons, TEXT(", "),
+                    [](const TSubclassOf<UFGConstructDisqualifier>& Reason) { return GetNameSafe(Reason.Get()); });
+                UE_LOG(LogAutomaticHoles, Verbose, TEXT("Hole hologram [%s] rejected placement at %.0f cm. Disqualifiers [%s]."),
+                    *Recipe->GetName(), Crossing.Offset, *ReasonNames);
+            }
+            return nullptr;
+        }
+
+        bValid = true;
+        return Hole;
+    }
+
     AFGHologram* PrepareHole(const FRoute& Route, const FCrossing& Crossing, AFGCharacterPlayer* Player)
     {
-        auto* Inventory = Player ? Player->GetInventory() : nullptr;
-        if (!Inventory)
+        if (!Player || !Player->GetInventory())
         {
             return nullptr;
         }
@@ -946,74 +1044,18 @@ namespace
         PlacementHit.ImpactPoint += PlacementOffset;
         PlacementHit.TraceStart += PlacementOffset;
         PlacementHit.TraceEnd += PlacementOffset;
-        AFGHologram* Hole = AFGHologram::SpawnHologramFromRecipe(Recipe, Player, PlacementHit.Location, Player);
-        if (!Hole)
+        if (auto* Hole = PrepareHoleAt(Route, Crossing, Player, Recipe, HoleCenter, PlacementHit))
         {
-            UE_LOG(LogAutomaticHoles, Warning, TEXT("Could not spawn the vanilla hole hologram [%s] at %.0f cm."),
-                *Recipe->GetName(), Crossing.Offset);
-            return nullptr;
+            return Hole;
         }
-        bool bValid = false;
-        ON_SCOPE_EXIT
+        for (const auto& Alternate : Crossing.AlternateFloorHits)
         {
-            if (!bValid)
+            if (auto* Hole = PrepareHoleAt(Route, Crossing, Player, Recipe, HoleCenter, Alternate))
             {
-                Hole->Destroy();
+                return Hole;
             }
-        };
-
-        // The Build Gun resets the spawn-time disqualifier before updating and validating placement.
-        Hole->ResetConstructDisqualifiers();
-        if (!Hole->IsValidHitResult(PlacementHit))
-        {
-            UE_LOG(LogAutomaticHoles, Verbose, TEXT("Hole hologram [%s] rejected the crossing surface at %.0f cm."),
-                *Recipe->GetName(), Crossing.Offset);
-            return nullptr;
         }
-        Hole->UpdateHologramPlacement(PlacementHit);
-
-        const FVector Normal = PlacementHit.ImpactNormal;
-        // The rectangular conveyor frame stays upright, even when the belt slopes.
-        const FVector PathAxis = bBeltWall ? Crossing.WallAxis.GetSafeNormal2D() : Crossing.WallAxis;
-        if (auto* WallHole = Cast<AFGWallPassthroughHologram>(Hole);
-            WallHole && !PathAxis.IsZero() && FMath::Abs(FVector::DotProduct(PathAxis, Normal)) < 0.99)
-        {
-            // Project the native depth onto the route axis so the rotated fitting still spans the wall.
-            const FVector Axis = FVector::DotProduct(PathAxis, Hole->GetActorForwardVector()) < 0 ? -PathAxis : PathAxis;
-            FAutomaticHolesWallAccess::AdjustDepth(WallHole, FMath::Abs(FVector::DotProduct(Axis, Normal)));
-            Hole->SetActorLocationAndRotation(HoleCenter, Axis.Rotation());
-            Hole->PostHologramPlacement(PlacementHit, false);
-        }
-        else
-        {
-            // Keep the native snap depth and remove the grid offset along the surface.
-            const FVector Adjustment = FVector::VectorPlaneProject(HoleCenter - Hole->GetActorLocation(), Normal);
-            Hole->SetActorLocation(Hole->GetActorLocation() + Adjustment);
-        }
-        {
-            const TGuardValue<const AFGHologram*> HoleGuard(ValidatingHole, Hole);
-            const TGuardValue<const AActor*> RouteGuard(RouteToIgnore, Route.Actor);
-            const TGuardValue<const AActor*> WallGuard(WallLayerToIgnore,
-                Crossing.bOverlappingWalls ? Crossing.Entry.GetActor() : nullptr);
-            // Affordability is checked for the complete route by the Build Gun.
-            Hole->ValidatePlacementAndCost(Inventory);
-        }
-        if (!Hole->CanConstruct())
-        {
-            if (UE_LOG_ACTIVE(LogAutomaticHoles, Verbose))
-            {
-                TArray<TSubclassOf<UFGConstructDisqualifier>> Reasons;
-                Hole->GetConstructDisqualifiers(Reasons);
-                const FString ReasonNames = FString::JoinBy(Reasons, TEXT(", "),
-                    [](const TSubclassOf<UFGConstructDisqualifier>& Reason) { return GetNameSafe(Reason.Get()); });
-                UE_LOG(LogAutomaticHoles, Verbose, TEXT("Hole hologram [%s] rejected placement at %.0f cm. Disqualifiers [%s]."),
-                    *Recipe->GetName(), Crossing.Offset, *ReasonNames);
-            }
-            return nullptr;
-        }
-
-        bValid = true;
-        return Hole;
+        return nullptr;
     }
 
     AFGBuildable* BuildHole(const FRoute& Route, const FCrossing& Crossing, AFGCharacterPlayer* Player,
